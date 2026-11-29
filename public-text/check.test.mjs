@@ -4,13 +4,14 @@
 // them as written. The tests that run gitleaks itself take its path from GITLEAKS, and fail rather
 // than pass quietly when CI is set and GITLEAKS is not.
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
-import { load, run, scan, scanDiff, unquote } from "./check.mjs";
+import { load, run, scan, scanDiff, testdataPath, unquote } from "./check.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const patterns = join(here, "patterns.json");
@@ -382,7 +383,8 @@ test("run: anything but a pull_request event, a bad sha, a bad patterns file or 
 });
 
 // fake writes a stand-in for gitleaks that checks how it was called, and reports each line of its
-// input that holds FAKE-SECRET, or exits 3 when its input holds FAIL.
+// input that holds FAKE-SECRET, as rule fake-rule under gitleaks.toml and fake-testdata-rule under
+// gitleaks-testdata.toml, or exits 3 when its input holds FAIL.
 function fake() {
   const dir = mkdtempSync(join(tmpdir(), "public-text-fake-"));
   const bin = join(dir, "gitleaks");
@@ -394,13 +396,15 @@ const a = process.argv.slice(2);
 const at = (f) => a[a.indexOf(f) + 1];
 const want = ["stdin", "--config", "--gitleaks-ignore-path", "--ignore-gitleaks-allow", "--redact", "--exit-code", "--report-path"];
 for (const w of want) if (!a.includes(w)) { console.error("missing " + w); process.exit(4); }
-if (at("--config") !== ${JSON.stringify(join(here, "gitleaks.toml"))}) { console.error("config"); process.exit(4); }
+const configs = { ${JSON.stringify(join(here, "gitleaks.toml"))}: "fake-rule", ${JSON.stringify(join(here, "gitleaks-testdata.toml"))}: "fake-testdata-rule" };
+const rule = configs[at("--config")];
+if (!rule) { console.error("config"); process.exit(4); }
 if (fs.realpathSync(at("--gitleaks-ignore-path")) !== fs.realpathSync(process.cwd()) || fs.readdirSync(process.cwd()).length !== 0) { console.error("cwd"); process.exit(4); }
 if (Object.keys(process.env).some((k) => k.startsWith("GITLEAKS"))) { console.error("env"); process.exit(4); }
 const input = fs.readFileSync(0, "utf8");
 if (input.includes("FAIL")) { console.error("it failed"); process.exit(3); }
 const found = [];
-input.split("\\n").forEach((l, i) => { if (l.includes("FAKE-SECRET")) found.push({ RuleID: "fake-rule", StartLine: i + 1, Secret: "REDACTED" }); });
+input.split("\\n").forEach((l, i) => { if (l.includes("FAKE-SECRET")) found.push({ RuleID: rule, StartLine: i + 1, Secret: "REDACTED" }); });
 fs.writeFileSync(at("--report-path"), JSON.stringify(found));
 `,
   );
@@ -436,6 +440,54 @@ test("run: gitleaks's findings in the diff, the title, the body and a message ar
   assert.equal(check(r, {}, ["--gitleaks", join(dirname(bin), "missing")]).code, 2);
 });
 
+test("testdataPath is a golangci-lint plugin's testdata JSON at the repository's root, and nothing else", () => {
+  for (const p of [
+    "plugins/golangci-lint/v2.6.0/testdata/cases/basic/response.json",
+    "plugins/golangci-lint/2.6.0/testdata/a.json",
+  ]) {
+    assert.ok(testdataPath.test(p), p);
+  }
+  for (const p of [
+    "plugins/golangci-lint/v2.6.0/cases/basic/response.json",
+    "plugins/golangci-lint/v2.6.0/testdata/cases/basic/response.txt",
+    "plugins/golangci-lint/v2.6.0/testdata/cases/basic/response.json.txt",
+    "vendor/plugins/golangci-lint/v2.6.0/testdata/a.json",
+    "plugins/golangci-lint/testdata/a.json",
+    "plugins/golangci-lint/v2.6.0/x/testdata/a.json",
+    "plugins/other/v2.6.0/testdata/a.json",
+  ]) {
+    assert.ok(!testdataPath.test(p), p);
+  }
+});
+
+test("run: a testdata JSON's added lines go to gitleaks with gitleaks-testdata.toml, and its path and every other line with gitleaks.toml", () => {
+  const bin = fake();
+  const td = "plugins/golangci-lint/v2.6.0/testdata/cases/a/response.json";
+  const r = repo(
+    {
+      [td]: "clean\nFAKE-SECRET\n",
+      "plugins/golangci-lint/v2.6.0/cases/a/response.json": "FAKE-SECRET\n",
+      "plugins/golangci-lint/v2.6.0/testdata/cases/a/response.txt": "FAKE-SECRET\n",
+      "vendor/plugins/golangci-lint/v2.6.0/testdata/a.json": "FAKE-SECRET\n",
+      "plugins/golangci-lint/v2/testdata/FAKE-SECRET.json": "clean\nFAKE-SECRET\n",
+    },
+    "m",
+  );
+  const { code, out } = check(r, {}, ["--gitleaks", bin]);
+  assert.equal(code, 1, out);
+  for (const w of [
+    new RegExp(`${td.replace(/\./g, "\\.")}, line 2: a secret \\(gitleaks rule fake-testdata-rule\\)`),
+    /plugins\/golangci-lint\/v2\.6\.0\/cases\/a\/response\.json, line 1: a secret \(gitleaks rule fake-rule\)/,
+    /plugins\/golangci-lint\/v2\.6\.0\/testdata\/cases\/a\/response\.txt, line 1: a secret \(gitleaks rule fake-rule\)/,
+    /vendor\/plugins\/golangci-lint\/v2\.6\.0\/testdata\/a\.json, line 1: a secret \(gitleaks rule fake-rule\)/,
+    /the path of file \d of the diff: a secret \(gitleaks rule fake-rule\)/,
+    /file \d of the diff, line 2: a secret \(gitleaks rule fake-testdata-rule\)/,
+    /public-text: 6 hits \(secret 6\)/,
+  ]) {
+    assert.match(out, w);
+  }
+});
+
 test("run: the real gitleaks finds a secret that the pull request tries to hide from it", (t) => {
   const bin = process.env.GITLEAKS;
   if (!bin) {
@@ -464,6 +516,76 @@ test("run: the real gitleaks finds a secret that the pull request tries to hide 
   const hidden = check(r, {}, ["--gitleaks", bin]);
   assert.equal(hidden.code, 1, hidden.out);
   assert.match(hidden.out, /a\.txt, line 1: a secret \(gitleaks rule /);
+});
+
+test("run: the real gitleaks allows a linter list in a golangci-lint plugin's testdata, and nothing else", (t) => {
+  const bin = process.env.GITLEAKS;
+  if (!bin) {
+    assert.ok(!process.env.CI, "CI is set and GITLEAKS is not, so this test cannot run");
+    t.diagnostic("GITLEAKS is not set, so the real gitleaks was not run");
+    return;
+  }
+  const k = j("ke", "y");
+  const at = (o) => JSON.stringify(o);
+  // A linter list as a plugin's recorded response holds it, on one line and printed with spaces.
+  const list = [
+    at([{ [k]: "exhaustruct_v5", on: false }, { [k]: "err113", on: true }, { [k]: "govet", on: true }]),
+    "{",
+    `  "${k}": "exhaustruct_v5",`,
+    '  "on": false',
+    "}",
+    "",
+  ].join("\n");
+  // 40 lower-case hex, of entropy 3.8: above the 3.5 that generic-api-key wants, as a real key's is.
+  const hex = createHash("sha1").update("public-text fixture 2b").digest("hex");
+  const mixed = createHash("sha256").update("public-text fixture 3").digest("base64").replace(/[^A-Za-z0-9]/g, "").slice(0, 32);
+  const tok = j("tok", "en");
+  const td = "plugins/golangci-lint/v2.6.0/testdata/cases";
+  const files = {
+    // 1. passes: the list at that path.
+    [`${td}/basic/response.json`]: list,
+    // 2. fails: a 40-character lower-case hex value under key at that path.
+    [`${td}/hex/response.json`]: `${at({ [k]: hex })}\n`,
+    // 3. fails: a mixed-case, high-entropy value under key at that path.
+    [`${td}/mixed/response.json`]: `${at({ [k]: mixed })}\n`,
+    // 4. fails: the same list at other paths.
+    "plugins/golangci-lint/v2.6.0/cases/basic/response.json": list,
+    [`${td}/basic/response.txt`]: list,
+    [`vendor/${td}/basic/response.json`]: list,
+    // 5. fails: a value under another field name at that path, alone and beside an allowed key, and
+    // a longer field name that ends in key.
+    [`${td}/other/response.json`]: [
+      at({ [tok]: mixed }),
+      at({ [k]: "exhaustruct_v5", [tok]: mixed }),
+      at({ [j("x_", k)]: "exhaustruct_v5" }),
+      "",
+    ].join("\n"),
+    // 6. the seam of the testdata run: a file at that path whose added lines hold the allowed list
+    // and also a value under another field name is still flagged at that line, and only there.
+    [`${td}/seam/response.json`]: `${list}{\n  "${tok}": "${mixed}"\n}\n`,
+  };
+  const { code, out } = check(repo(files, "m"), {}, ["--gitleaks", bin]);
+  assert.equal(code, 1, out);
+  const want = [
+    [`${td}/hex/response.json`, 1],
+    [`${td}/mixed/response.json`, 1],
+    ["plugins/golangci-lint/v2.6.0/cases/basic/response.json", 1],
+    ["plugins/golangci-lint/v2.6.0/cases/basic/response.json", 3],
+    [`${td}/basic/response.txt`, 1],
+    [`${td}/basic/response.txt`, 3],
+    [`vendor/${td}/basic/response.json`, 1],
+    [`vendor/${td}/basic/response.json`, 3],
+    [`${td}/other/response.json`, 1],
+    [`${td}/other/response.json`, 2],
+    [`${td}/other/response.json`, 3],
+    [`${td}/seam/response.json`, 7],
+  ];
+  for (const [f, line] of want) {
+    assert.ok(out.includes(`::error file=${f},line=${line},title=public-text secret::${f}, line ${line}: a secret (gitleaks rule generic-api-key)`), `${f}:${line}\n${out}`);
+  }
+  assert.ok(!out.includes(`file=${td}/basic/response.json,`), out);
+  assert.match(out, new RegExp(`public-text: ${want.length} hits \\(secret ${want.length}\\)`));
+  assert.ok(!out.includes(hex) && !out.includes(mixed), "the log holds the secret");
 });
 
 test("the workflow and its test fetch the same gitleaks", () => {
