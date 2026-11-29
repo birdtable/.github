@@ -1,0 +1,29 @@
+# The gitleaks config check.mjs passes with --config for the lines a pull request adds to a file
+# whose path is plugins/golangci-lint/<version>/testdata/<...>.json, and for no other text: gitleaks's
+# own rules, as in gitleaks.toml, and the one allowlist entry below. gitleaks reads text on its stdin
+# and sees no path, so check.mjs decides the path from git's diff (testdataPath there); the entry
+# holds no paths condition, which would never match. Like gitleaks.toml, it is passed with --config,
+# so nothing in the pull request decides what gitleaks looks for.
+[extend]
+useDefault = true
+
+# What it allows: a generic-api-key finding, and no other rule's, whose whole match is
+# key":"<name>", with optional space around the colon, where <name> is a lower-case name of 2 to 24
+# letters, then at most 3 digits, then an optional _v<n> of 1 or 2 digits: exhaustruct_v5, err113.
+#
+# Why: a golangci-lint plugin's recorded responses list linters as {"key":"<linter>","on":false},
+# and generic-api-key reads a long enough linter name under "key" as a secret, so every pull request
+# that adds a plugin version's testdata was refused. A value with a digit inside it, an upper-case
+# letter, more than 3 digits, or any other field's value, is still a secret: a 40-character
+# lower-case hex token, the shape of many real keys, never matches. The match is anchored at both
+# ends, so a longer field name such as x_key is not allowed either.
+#
+# The fixtures that hold it are check.test.mjs's "run: the real gitleaks allows a linter list in a
+# golangci-lint plugin's testdata, and nothing else": the linter list passes at that path; a hex
+# value, a mixed-case value, the same list at other paths, and a key under another field name, on
+# its own line and beside an allowed one, are each still a secret.
+[[allowlists]]
+description = "lower-case linter names under key in a golangci-lint plugin's testdata"
+targetRules = ["generic-api-key"]
+regexTarget = "match"
+regexes = ['''^key"\s*:\s*"[a-z]{2,24}[0-9]{0,3}(?:_v[0-9]{1,2})?"$''']

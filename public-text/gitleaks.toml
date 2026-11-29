@@ -1,4 +1,6 @@
-# The gitleaks config check.mjs passes with --config: gitleaks's own rules, unchanged. Passing it means
+# The gitleaks config check.mjs passes with --config: gitleaks's own rules, unchanged, for every path
+# and line but the lines added to a golangci-lint plugin's testdata JSON, which gitleaks-testdata.toml
+# takes. Passing it means
 # a GITLEAKS_CONFIG in the environment, or a .gitleaks.toml in the pull request, never decides what
 # gitleaks looks for.
 [extend]
