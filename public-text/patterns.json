@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "about": "The patterns of the public-text check (check.mjs, called by .github/workflows/public-text.yml). Each class is a regular expression in JavaScript's syntax, matched against every line with the flags given and g. A match is a hit unless one of the class's allow expressions, matched without case, finds the match's allowGroup (0, the default, is the whole match). Any other reader of this file follows the same rule. The agent class writes a letter of each name as a one-letter class, so this file holds no name as written.",
+  "about": "The patterns of the public-text check (check.mjs, called by .github/workflows/public-text.yml). Each class is a regular expression in JavaScript's syntax, matched against every line with the flags given and g. A match is a hit unless one of the class's allow expressions, matched without case, finds the match's allowGroup (0, the default, is the whole match). Any other reader of this file follows the same rule. The agent class writes a letter of each name as a one-letter class, so this file holds no name as written. It takes a lent session's label by its form, L-<word>-<n> and W-<n>, so a new numbered label needs no change here; the three unnumbered labels are words in the same pattern.",
   "classes": [
     {
       "name": "home",
@@ -39,7 +39,7 @@
     {
       "name": "agent",
       "what": "an agent name",
-      "pattern": "(?<![-\\w])(?:platform-h[u]b|review-f[a]ble|f[a]ble-[a-z]+|files-r[e]view-\\d+|(?:process|files|console)-(?:lead|review|lander|\\d+))\\b",
+      "pattern": "(?<![-\\w])(?:platform-h[u]b|review-f[a]ble|f[a]ble-[a-z]+|files-r[e]view-\\d+|(?:process|files|console)-(?:lead|review|lander|\\d+)|L-[a-z]+-\\d+|W-\\d+|L-(?:h[e]avy|pr[o]ver|sp[a]re))\\b",
       "flags": ""
     },
     {
