@@ -79,6 +79,15 @@ const cases = {
       j("to console", "-7."),
       j("tmp/process", "-1"),
       j("x.files", "-lead"),
+      // A lent session's label, by its form: L-<word>-<n>, W-<n>, and the three unnumbered ones.
+      j("L-se", "c-1"),
+      j("(L-con", "sole-12)"),
+      j("tmp/L-se", "c-1."),
+      j("W", "-1"),
+      j("by W", "-23,"),
+      j("L-he", "avy"),
+      j("L-pro", "ver"),
+      j("L-sp", "are"),
     ],
     miss: [
       j("utf", "-8"),
@@ -88,6 +97,17 @@ const cases = {
       j("socket", "-4"),
       j("n", "-1"),
       j("processes", "-1"),
+      j("URL-se", "c-1"),
+      j("x-L-se", "c-1"),
+      j("L-se", "c-1x"),
+      j("L", "-2"),
+      j("L-sha", "ped"),
+      j("L-he", "avyweight"),
+      j("an L-spa", "red row"),
+      j("HW", "-2"),
+      j("x-W", "-2"),
+      j("W", "-2b"),
+      j("W", "-"),
     ],
   },
   private: {
@@ -340,6 +360,18 @@ test("run: each commit's author and committer are checked, and named by place, n
   for (const t of [mail, agent]) assert.ok(!out.includes(t), `the log holds ${t}`);
   // A no-reply author and committer are clean.
   assert.equal(check(repo({ "a.txt": "x\n" }, "m", { GIT_AUTHOR_EMAIL: "noreply@github.com" }), {}).code, 0);
+});
+
+test("run: a body signed with a lent session's label is 1, in each form, and a near miss is 0", () => {
+  const r = repo({ "a.txt": "x\n" }, "m");
+  for (const label of [j("L-se", "c-1"), j("W", "-2"), j("L-he", "avy"), j("L-pro", "ver"), j("L-sp", "are")]) {
+    const { code, out } = check(r, { PR_TITLE: "t", PR_BODY: `Fixes it.\n\n${label}` });
+    assert.equal(code, 1, out);
+    assert.match(out, /::error title=public-text agent::the pull request's body, line 3: an agent name/);
+    assert.ok(!out.includes(label), `the log holds ${label}`);
+  }
+  const near = [j("URL-se", "c-1"), j("L-sha", "ped"), j("W", "-2b")].join(" ");
+  assert.equal(check(r, { PR_TITLE: "t", PR_BODY: `Fixes it.\n\n${near}` }).code, 0);
 });
 
 test("run: in Actions the pull request comes from the event's file, never from the environment", () => {
