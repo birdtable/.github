@@ -790,7 +790,7 @@ test("fetchRevisions reads every page of the body's edits and the title's rename
         { editedAt: "2026-12-07T08:00:00Z", deletedAt: null, diff: "first" },
       ],
     },
-    "timelineItems:": { hasNextPage: false, endCursor: null, nodes: [{ createdAt: "2026-12-07T08:03:00Z", previousTitle: "old title" }, {}] },
+    "timelineItems:": { hasNextPage: false, endCursor: null, nodes: [{ createdAt: "2026-12-07T08:03:00Z", previousTitle: "old title" }] },
   };
   const calls = [];
   const get = (answer) => async (url, init) => {
@@ -803,7 +803,12 @@ test("fetchRevisions reads every page of the body's edits and the title's rename
     const p = pages[`${field}:${after}`];
     return { ok: true, status: 200, json: async () => ({ data: { node: { [field]: { pageInfo: { hasNextPage: p.hasNextPage, endCursor: p.endCursor }, nodes: p.nodes } } } }) };
   };
-  const got = await fetchRevisions(env, get(page));
+  // fetchRevisions takes the token: each call is given a copy of its env, which holds no GITHUB_TOKEN
+  // after it, read or refused.
+  const taken = (e) => assert.ok(!Object.hasOwn(e, "GITHUB_TOKEN"), "the env still holds GITHUB_TOKEN");
+  const mine = { ...env };
+  const got = await fetchRevisions(mine, get(page));
+  taken(mine);
   assert.deepEqual(got, {
     title: [{ at: "2026-12-07T08:03:00Z", text: "old title" }],
     body: [
@@ -816,6 +821,13 @@ test("fetchRevisions reads every page of the body's edits and the title's rename
   // Every failure throws, and none says the token.
   const answer = (v, status = 200) => get(() => ({ ok: status === 200, status, json: async () => v }));
   const answerPage = (pageInfo, nodes) => get((field) => ({ ok: true, status: 200, json: async () => ({ data: { node: { [field]: { pageInfo, nodes } } } }) }));
+  // The body's edits as page answers them, and the title's renames as nodes.
+  const answerTimeline = (nodes) =>
+    get((field, after) =>
+      field === "timelineItems"
+        ? { ok: true, status: 200, json: async () => ({ data: { node: { timelineItems: { pageInfo: { hasNextPage: false, endCursor: null }, nodes } } } }) }
+        : page(field, after),
+    );
   const refused = [
     [{ ...env, GITHUB_TOKEN: "" }, get(page)],
     [{ ...env, GITHUB_GRAPHQL_URL: "http://graphql.invalid/graphql" }, get(page)],
@@ -826,9 +838,19 @@ test("fetchRevisions reads every page of the body's edits and the title's rename
     [env, answer({ data: { node: null } })],
     [env, answerPage({ hasNextPage: true, endCursor: null }, [])],
     [env, answerPage({ hasNextPage: false }, [{ editedAt: "now", deletedAt: null, diff: "x" }])],
+    // A revision that is there but could not be read: a body edit not deleted with no diff, a null
+    // node, and a rename with no earlier title, or none of its fields, or no time.
+    [env, answerPage({ hasNextPage: false, endCursor: null }, [{ editedAt: "2026-12-07T08:00:00Z", deletedAt: null, diff: null }])],
+    [env, answerPage({ hasNextPage: false, endCursor: null }, [{ editedAt: "2026-12-07T08:00:00Z", diff: 7 }])],
+    [env, answerPage({ hasNextPage: false, endCursor: null }, [null])],
+    [env, answerTimeline([{ createdAt: "2026-12-07T08:03:00Z", previousTitle: null }])],
+    [env, answerTimeline([{}])],
+    [env, answerTimeline([{ previousTitle: "old title" }])],
   ];
   for (const [e, g] of refused) {
-    await assert.rejects(fetchRevisions(e, g), (err) => !err.message.includes("fixture"));
+    const mine = { ...e };
+    await assert.rejects(fetchRevisions(mine, g), (err) => !err.message.includes("fixture"));
+    taken(mine);
   }
   assert.deepEqual(readRevisions({ title: [], body: [] }), { title: [], body: [] });
 });

@@ -215,13 +215,19 @@ const revisionQueries = {
 // API (GITHUB_GRAPHQL_URL) with the token GITHUB_TOKEN: the body's every revision that GitHub keeps
 // (userContentEdits, whose diff is the whole body as edited), and the title before each rename
 // (RenamedTitleEvent). A revision whose owner deleted it from the history is not public, and is left
-// out. get is fetch, or a stand-in. Any failure throws, so a history that could not be read is never
-// read as an empty one; nothing it read is ever in what it throws.
+// out; a body edit that is not deleted and has no diff, or a rename with no earlier title or time, is
+// one that could not be read, and throws. get is fetch, or a stand-in. Any failure throws, so a history
+// that could not be read is never read as an empty one; nothing it read is ever in what it throws.
+//
+// It takes the token: env's GITHUB_TOKEN is deleted before anything else is done, read or refused, so
+// that, given process.env, no git or gitleaks this check starts after it holds the token.
 export async function fetchRevisions(env, get = fetch) {
+  const token = env.GITHUB_TOKEN;
+  delete env.GITHUB_TOKEN;
   if (!env.GITHUB_EVENT_PATH) throw new Error("GITHUB_EVENT_PATH is not set");
   const id = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, "utf8")).pull_request?.node_id;
   if (typeof id !== "string" || !/^[A-Za-z0-9_=-]+$/.test(id)) throw new Error("the event names no pull request's node");
-  if (!env.GITHUB_TOKEN) throw new Error("GITHUB_TOKEN is not set, so the pull request's earlier revisions cannot be read");
+  if (!token) throw new Error("GITHUB_TOKEN is not set, so the pull request's earlier revisions cannot be read");
   const url = env.GITHUB_GRAPHQL_URL || "https://api.github.com/graphql";
   if (!url.startsWith("https://")) throw new Error("GITHUB_GRAPHQL_URL is not an https url");
   const all = async (field) => {
@@ -230,7 +236,7 @@ export async function fetchRevisions(env, get = fetch) {
     for (let i = 0; i < 100; i++) {
       const r = await get(url, {
         method: "POST",
-        headers: { authorization: `bearer ${env.GITHUB_TOKEN}`, "content-type": "application/json", "user-agent": "public-text" },
+        headers: { authorization: `bearer ${token}`, "content-type": "application/json", "user-agent": "public-text" },
         body: JSON.stringify({ query: revisionQueries[field], variables: { id, after } }),
       });
       if (!r.ok) throw new Error(`GitHub's GraphQL API answered ${r.status} for the pull request's ${field}`);
@@ -249,12 +255,19 @@ export async function fetchRevisions(env, get = fetch) {
     }
     throw new Error(`the pull request has more than 100 pages of ${field}`);
   };
-  const body = (await all("userContentEdits"))
-    .filter((n) => n && n.deletedAt == null && typeof n.diff === "string")
-    .map((n) => ({ at: n.editedAt, text: n.diff }));
-  const title = (await all("timelineItems"))
-    .filter((n) => n && typeof n.previousTitle === "string")
-    .map((n) => ({ at: n.createdAt, text: n.previousTitle }));
+  const body = [];
+  for (const n of await all("userContentEdits")) {
+    if (n && n.deletedAt != null) continue;
+    if (typeof n?.diff !== "string") throw new Error("GitHub's GraphQL API answered a body edit that is not deleted and has no diff");
+    body.push({ at: n.editedAt, text: n.diff });
+  }
+  const title = [];
+  for (const n of await all("timelineItems")) {
+    if (typeof n?.previousTitle !== "string" || typeof n.createdAt !== "string") {
+      throw new Error("GitHub's GraphQL API answered a title rename with no earlier title or no time");
+    }
+    title.push({ at: n.createdAt, text: n.previousTitle });
+  }
   return readRevisions({ title, body });
 }
 
