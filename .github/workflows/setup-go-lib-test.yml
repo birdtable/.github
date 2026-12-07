@@ -4,8 +4,8 @@
 #   go-proc     on Linux, macOS and Windows, sets go-proc up at a pinned commit, with go-proc's tools
 #               from testdata/go-proc.tools.lock, then builds and vets it, runs each tool, and ends
 #               with setup-go-lib/save. A dispatch on main writes the cache and the next one reads it
-#               whole: the summary gives each phase's seconds, cold and warm. On a pull request the
-#               save must write nothing: a pull request can't save the cache.
+#               whole: the summary gives each phase's seconds, cold and warm. On any other run, a
+#               pull request's above all, the save must write nothing.
 #   wrong-sha   the same lock with one digit of one sha256 changed is red, for that reason.
 #
 # It holds no secret, and its token reads contents alone.
@@ -83,16 +83,19 @@ jobs:
       - id: save
         uses: ./.setup-go-lib/.github/actions/setup-go-lib/save
 
-      - name: a pull request saves nothing
-        if: github.event_name == 'pull_request'
+      # A pull request, a push, and a dispatch of any branch but main.
+      - name: a run but main's schedule or dispatch saves nothing
+        if: ${{ !(github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) }}
         env:
           SAVED: ${{ steps.save.outputs.saved }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
         run: |
           if [ "$SAVED" != false ]; then
-            echo "::error title=setup-go-lib-test::a pull request's run wrote the cache (saved=$SAVED)"
+            echo "::error title=setup-go-lib-test::$EVENT on $REF wrote the cache (saved=$SAVED)"
             exit 1
           fi
-          echo "a pull request's run read the cache and wrote nothing"
+          echo "$EVENT on $REF read the cache and wrote nothing"
 
   wrong-sha:
     runs-on: ubuntu-latest
