@@ -872,9 +872,16 @@ test("fetchRevisions reads every page of the body's edits and the title's rename
   });
   assert.equal(calls.length, 3);
   for (const c of calls) assert.deepEqual(c, { url: env.GITHUB_GRAPHQL_URL, auth: "bearer fixture", id: "PR_kwDOA1b2c3" });
-  // Every failure throws, and none says the token.
+  // Every failure throws its own refusal, and none says the token. Each row names the refusal it
+  // expects, so a row is never passed by a later refusal of another field.
   const answer = (v, status = 200) => get(() => ({ ok: status === 200, status, json: async () => v }));
-  const answerPage = (pageInfo, nodes) => get((field) => ({ ok: true, status: 200, json: async () => ({ data: { node: { [field]: { pageInfo, nodes } } } }) }));
+  // The body's edits as one page, and the title's renames as an empty last page.
+  const answerPage = (pageInfo, nodes) =>
+    get((field) =>
+      field === "userContentEdits"
+        ? { ok: true, status: 200, json: async () => ({ data: { node: { userContentEdits: { pageInfo, nodes } } } }) }
+        : { ok: true, status: 200, json: async () => ({ data: { node: { timelineItems: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } } }) },
+    );
   // The body's edits as page answers them, and the title's renames as nodes.
   const answerTimeline = (nodes) =>
     get((field, after) =>
@@ -882,28 +889,34 @@ test("fetchRevisions reads every page of the body's edits and the title's rename
         ? { ok: true, status: 200, json: async () => ({ data: { node: { timelineItems: { pageInfo: { hasNextPage: false, endCursor: null }, nodes } } } }) }
         : page(field, after),
     );
+  const edit = /answered a body edit that is not deleted and has no diff/;
+  const rename = /answered a title rename with no earlier title or no time/;
   const refused = [
-    [{ ...env, GITHUB_TOKEN: "" }, get(page)],
-    [{ ...env, GITHUB_GRAPHQL_URL: "http://graphql.invalid/graphql" }, get(page)],
-    [{ ...env, GITHUB_EVENT_PATH: eventFile({ node_id: "a b" }) }, get(page)],
-    [{ ...env, GITHUB_EVENT_PATH: undefined }, get(page)],
-    [env, answer({}, 403)],
-    [env, answer({ errors: [{ type: "FORBIDDEN", message: "x" }] })],
-    [env, answer({ data: { node: null } })],
-    [env, answerPage({ hasNextPage: true, endCursor: null }, [])],
-    [env, answerPage({ hasNextPage: false }, [{ editedAt: "now", deletedAt: null, diff: "x" }])],
+    [{ ...env, GITHUB_TOKEN: "" }, get(page), /GITHUB_TOKEN is not set/],
+    [{ ...env, GITHUB_GRAPHQL_URL: "http://graphql.invalid/graphql" }, get(page), /GITHUB_GRAPHQL_URL is not an https url/],
+    [{ ...env, GITHUB_EVENT_PATH: eventFile({ node_id: "a b" }) }, get(page), /the event names no pull request's node/],
+    [{ ...env, GITHUB_EVENT_PATH: undefined }, get(page), /GITHUB_EVENT_PATH is not set/],
+    [env, answer({}, 403), /answered 403 for the pull request's userContentEdits/],
+    [env, answer({ errors: [{ type: "FORBIDDEN", message: "x" }] }), /answered an error for the pull request's userContentEdits: FORBIDDEN/],
+    [env, answer({ data: { node: null } }), /answered no userContentEdits for the pull request/],
+    [env, answerPage({ hasNextPage: true, endCursor: null }, []), /answered a page of userContentEdits with no cursor/],
+    [env, answerPage({ hasNextPage: false }, [{ editedAt: "now", deletedAt: null, diff: "x" }]), /the pull request's earlier bodys are not a list of texts and times/],
     // A revision that is there but could not be read: a body edit not deleted with no diff, a null
     // node, and a rename with no earlier title, or none of its fields, or no time.
-    [env, answerPage({ hasNextPage: false, endCursor: null }, [{ editedAt: "2026-12-07T08:00:00Z", deletedAt: null, diff: null }])],
-    [env, answerPage({ hasNextPage: false, endCursor: null }, [{ editedAt: "2026-12-07T08:00:00Z", diff: 7 }])],
-    [env, answerPage({ hasNextPage: false, endCursor: null }, [null])],
-    [env, answerTimeline([{ createdAt: "2026-12-07T08:03:00Z", previousTitle: null }])],
-    [env, answerTimeline([{}])],
-    [env, answerTimeline([{ previousTitle: "old title" }])],
+    [env, answerPage({ hasNextPage: false, endCursor: null }, [{ editedAt: "2026-12-07T08:00:00Z", deletedAt: null, diff: null }]), edit],
+    [env, answerPage({ hasNextPage: false, endCursor: null }, [{ editedAt: "2026-12-07T08:00:00Z", diff: 7 }]), edit],
+    [env, answerPage({ hasNextPage: false, endCursor: null }, [null]), edit],
+    [env, answerTimeline([{ createdAt: "2026-12-07T08:03:00Z", previousTitle: null }]), rename],
+    [env, answerTimeline([{}]), rename],
+    [env, answerTimeline([{ previousTitle: "old title" }]), rename],
   ];
-  for (const [e, g] of refused) {
+  for (const [e, g, want] of refused) {
     const mine = { ...e };
-    await assert.rejects(fetchRevisions(mine, g), (err) => !err.message.includes("fixture"));
+    await assert.rejects(fetchRevisions(mine, g), (err) => {
+      assert.match(err.message, want);
+      assert.ok(!err.message.includes("fixture"), "the refusal holds the token");
+      return true;
+    });
     taken(mine);
   }
   assert.deepEqual(readRevisions({ title: [], body: [] }), { title: [], body: [] });
