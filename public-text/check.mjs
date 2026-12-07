@@ -436,7 +436,9 @@ export function run(argv, env, out = console.log, revisions = undefined) {
     const key = (path, a) => `${path}\0${a.line === 0 ? "" : "+"}\0${a.text}`;
     const held = new Set(diff.added.map((a) => key(files[a.file], a)));
     const heldNamed = new Set(fileHits.filter((h) => h.line === 0).map((h) => files[h.file]));
-    for (const c of commits) {
+    // git log lists the newest first; the patches are read oldest first, so their hits come in the
+    // order the history made them.
+    for (const c of [...commits].reverse()) {
       const d = scanDiff(classes, git("show", "--format=", ...diffFlags, "--diff-merges=remerge", c.sha));
       const patchHits = findings(classes, d.files, d.added.filter((a) => !held.has(key(d.files[a.file], a))), args.gitleaks);
       const patchNamed = new Set(patchHits.filter((h) => h.line === 0).map((h) => h.file));
