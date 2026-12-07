@@ -129,6 +129,23 @@ const cases = {
       j("github.com/birdtable/private", "-notes"),
     ],
   },
+  // The text a masking layer writes where a secret-shaped value was. The first hit is the line go-run's
+  // redact/example_test.go was committed with.
+  mask: {
+    hit: [
+      j("\t\tpassword: [red", "acted: generic-api-key]"),
+      j("[RED", "ACTED: aws-access-token]"),
+      j("token=[Red", "acted:x"),
+    ],
+    miss: [
+      "redacted",
+      "the value is redacted in the log",
+      "[redacted]",
+      "redacted: generic-api-key",
+      "[redact: x]",
+      "[ redacted: x]",
+    ],
+  },
 };
 
 for (const [name, { hit, miss }] of Object.entries(cases)) {
@@ -307,6 +324,27 @@ test("run: a private tracker in a diff line, the body and a message is 1, and th
   for (const t of [issue, url]) assert.ok(!out.includes(t), `the log holds ${t}`);
   const prose = "a private field, privately#3, and go-proc#49";
   const clean = check(repo({ "a.txt": `${prose}\n` }, `fix\n\n${prose}`), { PR_TITLE: "Private fields", PR_BODY: prose });
+  assert.equal(clean.code, 0, clean.out);
+});
+
+test("run: a masking artefact in a diff line, the title, the body and a message is 1, and the word redacted is 0", () => {
+  const line = j("\t\tpassword: [red", "acted: generic-api-key]");
+  const mask = j("[red", "acted: generic-api-key]");
+  const r = repo({ "redact/example_test.go": `package redact\n${line}\n` }, `docs: an example\n\nwith ${mask}`);
+  const { code, out } = check(r, { PR_TITLE: `Example ${mask}`, PR_BODY: `line one\n${mask}` });
+  assert.equal(code, 1, out);
+  for (const w of [
+    /::error file=redact\/example_test\.go,line=2,title=public-text mask::redact\/example_test\.go, line 2: a masking artefact, text an agent's tooling wrote where a secret-shaped value was: write the example by hand, or rebuild it from a value that is not secret-shaped/,
+    /::error title=public-text mask::the pull request's title: a masking artefact/,
+    /::error title=public-text mask::the pull request's body, line 2: a masking artefact/,
+    new RegExp(`::error title=public-text mask::commit ${r.head}, message line 3: a masking artefact`),
+    /public-text: 4 hits \(mask 4\) over 1 files/,
+  ]) {
+    assert.match(out, w);
+  }
+  for (const t of [line, mask]) assert.ok(!out.includes(t), `the log holds ${t}`);
+  const prose = "the token is redacted in the log";
+  const clean = check(repo({ "a.txt": `${prose}\n` }, `fix\n\n${prose}`), { PR_TITLE: "Redacted tokens", PR_BODY: prose });
   assert.equal(clean.code, 0, clean.out);
 });
 
