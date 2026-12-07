@@ -2,8 +2,12 @@
 // public repository. It reads the text the pull request would publish:
 //
 //   - the lines its diff adds, and the paths of the files it adds, changes or renames;
-//   - its title and its body;
-//   - the message, author and committer of every commit from the merge base to the head;
+//   - its title and its body, and in Actions every earlier title and every earlier revision of
+//     the body, which GitHub keeps public in the pull request's history;
+//   - the message, author and committer of every commit from the merge base to the head, and each
+//     one's own patch, read as the diff is: a line a later commit removes is still public on the
+//     commit that added it. A merge's patch is its own lines alone (git's remerge diff), so what
+//     a merge of the base brings in, public already, is not read again;
 //
 // and matches each line against the classes of patterns.json, and, when given gitleaks, has gitleaks
 // look for secrets in the same text. A hit is printed as its place (a file and line, the title, a line
@@ -13,8 +17,10 @@
 //
 //   node check.mjs --patterns <patterns.json> --repo <clone> [--gitleaks <gitleaks binary>]
 //
-// In Actions it reads the pull request from the event's file, GITHUB_EVENT_PATH; anywhere else, from
-// BASE_SHA and HEAD_SHA (full shas), PR_TITLE and PR_BODY. GITHUB_EVENT_NAME, when set, must be
+// In Actions it reads the pull request from the event's file, GITHUB_EVENT_PATH, and its earlier
+// titles and body revisions from GitHub's GraphQL API, with the job's own token, GITHUB_TOKEN, which
+// needs no permission beyond reading the pull request; anywhere else, from BASE_SHA and HEAD_SHA
+// (full shas), PR_TITLE and PR_BODY, with no earlier revision. GITHUB_EVENT_NAME, when set, must be
 // pull_request. It runs no code from the pull request: git reads the clone, and nothing in it is
 // executed.
 import { execFileSync, spawnSync } from "node:child_process";
@@ -145,6 +151,132 @@ export function scanDiff(classes, diff) {
   return { files, hits, added };
 }
 
+// findings is the hits in entries, the paths and added lines of a diff that scanDiff read, whose
+// paths are files: patterns.json's classes in each one's text, and, given gitleaks, gitleaks's
+// findings, with gitleaks-testdata.toml for the lines added to a file at testdataPath,
+// gitleaks-gosum.toml for the lines added to a file at gosumPath, and gitleaks.toml for every path
+// and every other line. Each hit is {file, line, cls, what}, at its entry's file and line, line 0 for
+// a path.
+function findings(classes, files, entries, bin) {
+  const out = [];
+  for (const a of entries) {
+    for (const h of scan(classes, a.text)) out.push({ file: a.file, line: a.line, cls: h.cls.name, what: h.cls.what });
+  }
+  if (!bin) return out;
+  // The entries go to gitleaks one to a line, so a finding's line is the index of what it found in.
+  const testdata = (a) => a.line > 0 && testdataPath.test(files[a.file]);
+  const gosum = (a) => a.line > 0 && gosumPath.test(files[a.file]);
+  const runs = [
+    { config: gitleaksConfig, lines: entries.filter((a) => !testdata(a) && !gosum(a)) },
+    { config: gitleaksTestdataConfig, lines: entries.filter(testdata) },
+    { config: gitleaksGosumConfig, lines: entries.filter(gosum) },
+  ];
+  for (const { config, lines } of runs) {
+    if (lines.length === 0) continue;
+    // Each line ends in a newline, the last one too. gitleaks gives an allowlist whose regexTarget
+    // is line the text from the newline before the match to the newline after it; a last line with
+    // no newline after it would be given as the whole input, which no one-line allowance matches.
+    for (const f of gitleaks(bin, lines.map((a) => `${a.text}\n`).join(""), config)) {
+      const a = lines[f.StartLine - 1];
+      if (!a) throw new Error("gitleaks reported a line past the end of the diff");
+      out.push({ file: a.file, line: a.line, cls: "secret", what: secret(f) });
+    }
+  }
+  return out;
+}
+
+const secret = (f) => `a secret (gitleaks rule ${f.RuleID})`;
+
+// The flags of every diff the check reads, the head diff and each commit's patch alike. --text: a
+// file git calls binary is read line by line like any other, so its content and its path are
+// checked. Without it, git prints one line saying the files differ, and nothing to scan.
+const diffFlags = ["--text", "--no-color", "--no-ext-diff", "--unified=0", "-M"];
+
+// A time as GitHub writes one, the only text of a revision's that a hit's place holds.
+const stamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
+
+// readRevisions is the pull request's earlier revisions as run takes them, {title, body}, each a list
+// of {at, text}: a title as it was before it was renamed at at, and the body as it was edited at at.
+// Anything else is refused, so a revision that could not be read is never one read as clean.
+export function readRevisions(v) {
+  const list = (k) => {
+    const l = v?.[k];
+    if (!Array.isArray(l) || l.some((e) => typeof e?.text !== "string" || typeof e.at !== "string" || !stamp.test(e.at))) {
+      throw new Error(`the pull request's earlier ${k}s are not a list of texts and times`);
+    }
+    return l;
+  };
+  return { title: list("title"), body: list("body") };
+}
+
+// The GraphQL queries fetchRevisions pages through, by the pull request's connection each reads.
+const revisionQueries = {
+  userContentEdits:
+    "query($id: ID!, $after: String) { node(id: $id) { ... on PullRequest { userContentEdits(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { editedAt deletedAt diff } } } } }",
+  timelineItems:
+    "query($id: ID!, $after: String) { node(id: $id) { ... on PullRequest { timelineItems(first: 100, after: $after, itemTypes: [RENAMED_TITLE_EVENT]) { pageInfo { hasNextPage endCursor } nodes { ... on RenamedTitleEvent { createdAt previousTitle } } } } } }",
+};
+
+// fetchRevisions reads the pull request of the event's file, GITHUB_EVENT_PATH, from GitHub's GraphQL
+// API (GITHUB_GRAPHQL_URL) with the token GITHUB_TOKEN: the body's every revision that GitHub keeps
+// (userContentEdits, whose diff is the whole body as edited), and the title before each rename
+// (RenamedTitleEvent). A revision whose owner deleted it from the history is not public, and is left
+// out; a body edit that is not deleted and has no diff, or a rename with no earlier title or time, is
+// one that could not be read, and throws. get is fetch, or a stand-in. Any failure throws, so a history
+// that could not be read is never read as an empty one; nothing it read is ever in what it throws.
+//
+// It takes the token: env's GITHUB_TOKEN is deleted before anything else is done, read or refused, so
+// that, given process.env, no git or gitleaks this check starts after it holds the token.
+export async function fetchRevisions(env, get = fetch) {
+  const token = env.GITHUB_TOKEN;
+  delete env.GITHUB_TOKEN;
+  if (!env.GITHUB_EVENT_PATH) throw new Error("GITHUB_EVENT_PATH is not set");
+  const id = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, "utf8")).pull_request?.node_id;
+  if (typeof id !== "string" || !/^[A-Za-z0-9_=-]+$/.test(id)) throw new Error("the event names no pull request's node");
+  if (!token) throw new Error("GITHUB_TOKEN is not set, so the pull request's earlier revisions cannot be read");
+  const url = env.GITHUB_GRAPHQL_URL || "https://api.github.com/graphql";
+  if (!url.startsWith("https://")) throw new Error("GITHUB_GRAPHQL_URL is not an https url");
+  const all = async (field) => {
+    const nodes = [];
+    let after = null;
+    for (let i = 0; i < 100; i++) {
+      const r = await get(url, {
+        method: "POST",
+        headers: { authorization: `bearer ${token}`, "content-type": "application/json", "user-agent": "public-text" },
+        body: JSON.stringify({ query: revisionQueries[field], variables: { id, after } }),
+      });
+      if (!r.ok) throw new Error(`GitHub's GraphQL API answered ${r.status} for the pull request's ${field}`);
+      const doc = await r.json();
+      if (Array.isArray(doc?.errors) && doc.errors.length > 0) {
+        throw new Error(`GitHub's GraphQL API answered an error for the pull request's ${field}: ${String(doc.errors[0]?.type ?? "no type")}`);
+      }
+      const page = doc?.data?.node?.[field];
+      if (!Array.isArray(page?.nodes) || typeof page.pageInfo?.hasNextPage !== "boolean") {
+        throw new Error(`GitHub's GraphQL API answered no ${field} for the pull request`);
+      }
+      nodes.push(...page.nodes);
+      if (!page.pageInfo.hasNextPage) return nodes;
+      after = page.pageInfo.endCursor;
+      if (typeof after !== "string") throw new Error(`GitHub's GraphQL API answered a page of ${field} with no cursor`);
+    }
+    throw new Error(`the pull request has more than 100 pages of ${field}`);
+  };
+  const body = [];
+  for (const n of await all("userContentEdits")) {
+    if (n && n.deletedAt != null) continue;
+    if (typeof n?.diff !== "string") throw new Error("GitHub's GraphQL API answered a body edit that is not deleted and has no diff");
+    body.push({ at: n.editedAt, text: n.diff });
+  }
+  const title = [];
+  for (const n of await all("timelineItems")) {
+    if (typeof n?.previousTitle !== "string" || typeof n.createdAt !== "string") {
+      throw new Error("GitHub's GraphQL API answered a title rename with no earlier title or no time");
+    }
+    title.push({ at: n.createdAt, text: n.previousTitle });
+  }
+  return readRevisions({ title, body });
+}
+
 // escape writes a value into a workflow command, as GitHub reads one.
 const escape = (s, prop) => {
   let out = String(s).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
@@ -219,8 +351,10 @@ export function pullRequest(env) {
   return { base: sha(p.base?.sha), head: sha(p.head?.sha), title: text(p.title, "title"), body: text(p.body, "body") };
 }
 
-// run is the check: it prints each hit and a summary, and returns the exit status.
-export function run(argv, env, out = console.log) {
+// run is the check: it prints each hit and a summary, and returns the exit status. revisions is the
+// pull request's earlier titles and body revisions, as fetchRevisions reads them; in Actions a run
+// without them is 2, and anywhere else there are none unless given.
+export function run(argv, env, out = console.log, revisions = undefined) {
   const args = {};
   for (let i = 0; i < argv.length; i += 2) {
     if (!["--patterns", "--repo", "--gitleaks"].includes(argv[i]) || argv[i + 1] === undefined) {
@@ -247,6 +381,10 @@ export function run(argv, env, out = console.log) {
     out(`::error title=public-text::the check could not run, so nothing was checked: ${escape(e.message.split("\n")[0])}`);
     return 2;
   }
+  if (env.GITHUB_ACTIONS === "true" && revisions === undefined) {
+    out(`::error title=public-text::the check could not run, so nothing was checked: the pull request's earlier revisions were not read`);
+    return 2;
+  }
   for (const k of ["base", "head"]) {
     if (!/^[0-9a-f]{40}$/.test(pr[k])) {
       out(`::error title=public-text::the pull request's ${k} is not a full commit sha`);
@@ -257,45 +395,20 @@ export function run(argv, env, out = console.log) {
   const hits = []; // {place, file?, line?, what, cls}
   let files;
   let commits;
+  let earlier;
   try {
+    earlier = revisions === undefined ? { title: [], body: [] } : readRevisions(revisions);
     const classes = load(readFileSync(args.patterns, "utf8"));
     const git = (...a) =>
       execFileSync("git", ["-C", args.repo, "-c", "core.quotePath=false", ...a], { encoding: "utf8", maxBuffer: 1 << 30 });
     const base = git("merge-base", pr.base, pr.head).trim();
     const range = `${base}..${pr.head}`;
 
-    // --text: a file git calls binary is read line by line like any other, so its content and its
-    // path are checked. Without it, git prints one line saying the files differ, and nothing to scan.
-    const diff = scanDiff(classes, git("diff", "--text", "--no-color", "--no-ext-diff", "--unified=0", "-M", base, pr.head));
+    const diff = scanDiff(classes, git("diff", ...diffFlags, base, pr.head));
     files = diff.files;
-    const secret = (f) => `a secret (gitleaks rule ${f.RuleID})`;
     // The diff's hits are gathered first, gitleaks's with the rest, so that a file whose path either
     // one hits is named by its number in the diff in every line about it, never by its path.
-    const fileHits = diff.hits.map((h) => ({ file: h.file, line: h.line, cls: h.cls.name, what: h.cls.what }));
-    if (args.gitleaks) {
-      // The diff's paths and added lines go to gitleaks one to a line, so a finding's line is the
-      // index of what it found in. The lines added to a file at testdataPath go in a run of their
-      // own, with gitleaks-testdata.toml, and those added to a file at gosumPath in another, with
-      // gitleaks-gosum.toml; every path, and every other line, with gitleaks.toml.
-      const testdata = (a) => a.line > 0 && testdataPath.test(files[a.file]);
-      const gosum = (a) => a.line > 0 && gosumPath.test(files[a.file]);
-      const runs = [
-        { config: gitleaksConfig, lines: diff.added.filter((a) => !testdata(a) && !gosum(a)) },
-        { config: gitleaksTestdataConfig, lines: diff.added.filter(testdata) },
-        { config: gitleaksGosumConfig, lines: diff.added.filter(gosum) },
-      ];
-      for (const { config, lines } of runs) {
-        if (lines.length === 0) continue;
-        // Each line ends in a newline, the last one too. gitleaks gives an allowlist whose regexTarget
-        // is line the text from the newline before the match to the newline after it; a last line with
-        // no newline after it would be given as the whole input, which no one-line allowance matches.
-        for (const f of gitleaks(args.gitleaks, lines.map((a) => `${a.text}\n`).join(""), config)) {
-          const a = lines[f.StartLine - 1];
-          if (!a) throw new Error("gitleaks reported a line past the end of the diff");
-          fileHits.push({ file: a.file, line: a.line, cls: "secret", what: secret(f) });
-        }
-      }
-    }
+    const fileHits = findings(classes, files, diff.added, args.gitleaks);
     const named = new Set(fileHits.filter((h) => h.line === 0).map((h) => h.file));
     for (const h of fileHits) {
       if (h.line === 0) hits.push({ place: `the path of file ${h.file + 1} of the diff`, cls: h.cls, what: h.what });
@@ -305,6 +418,23 @@ export function run(argv, env, out = console.log) {
 
     for (const h of scan(classes, pr.title)) hits.push({ place: "the pull request's title", cls: h.cls.name, what: h.cls.what });
     for (const h of scan(classes, pr.body)) hits.push({ place: `the pull request's body, line ${h.line}`, cls: h.cls.name, what: h.cls.what });
+
+    // An earlier title the same as the title is read as the title, and a revision's line the same as
+    // a line of the body as the body's; every other one is named by its time.
+    const bodyNow = new Set(pr.body.split("\n").map((l) => l.replace(/\r$/, "")));
+    const freshLine = (text, n) => {
+      const line = text.split("\n")[n - 1];
+      return line === undefined || !bodyNow.has(line.replace(/\r$/, ""));
+    };
+    const titles = earlier.title.filter((e) => e.text !== pr.title);
+    for (const e of titles) {
+      for (const h of scan(classes, e.text)) hits.push({ place: `the pull request's title before ${e.at}`, cls: h.cls.name, what: h.cls.what });
+    }
+    for (const e of earlier.body) {
+      for (const h of scan(classes, e.text)) {
+        if (freshLine(e.text, h.line)) hits.push({ place: `the pull request's body as it was at ${e.at}, line ${h.line}`, cls: h.cls.name, what: h.cls.what });
+      }
+    }
 
     // -z ends each commit's record with a NUL, a byte git never lets a message, a name or an email
     // hold. A record is the sha, the author, the committer, then the message.
@@ -323,10 +453,40 @@ export function run(argv, env, out = console.log) {
       for (const h of scan(classes, c.msg)) hits.push({ place: `commit ${c.sha}, message line ${h.line}`, cls: h.cls.name, what: h.cls.what });
     }
 
+    // Each commit's own patch, read as the head diff is. What the head diff holds is not read again:
+    // a line it adds to the same path is its hit already, and a path it holds is named, or not, as
+    // it is there. A merge's patch is its remerge diff: what the merge's own commit changes from the
+    // merge git would make of its parents, so a merge of the base reads none of the base's lines.
+    const key = (path, a) => `${path}\0${a.line === 0 ? "" : "+"}\0${a.text}`;
+    const held = new Set(diff.added.map((a) => key(files[a.file], a)));
+    const heldNamed = new Set(fileHits.filter((h) => h.line === 0).map((h) => files[h.file]));
+    // git log lists the newest first; the patches are read oldest first, so their hits come in the
+    // order the history made them.
+    for (const c of [...commits].reverse()) {
+      const d = scanDiff(classes, git("show", "--format=", ...diffFlags, "--diff-merges=remerge", c.sha));
+      const patchHits = findings(classes, d.files, d.added.filter((a) => !held.has(key(d.files[a.file], a))), args.gitleaks);
+      const patchNamed = new Set(patchHits.filter((h) => h.line === 0).map((h) => h.file));
+      d.files.forEach((p, i) => heldNamed.has(p) && patchNamed.add(i));
+      for (const h of patchHits) {
+        let place = `commit ${c.sha}, ${d.files[h.file]}, line ${h.line}`;
+        if (h.line === 0) place = `commit ${c.sha}, the path of file ${h.file + 1} of its patch`;
+        else if (patchNamed.has(h.file)) place = `commit ${c.sha}, file ${h.file + 1} of its patch, line ${h.line}`;
+        hits.push({ place, cls: h.cls, what: h.what });
+      }
+    }
+
     if (args.gitleaks) {
       for (const f of gitleaks(args.gitleaks, pr.title)) hits.push({ place: "the pull request's title", cls: "secret", what: secret(f) });
       for (const f of gitleaks(args.gitleaks, pr.body)) {
         hits.push({ place: `the pull request's body, line ${f.StartLine}`, cls: "secret", what: secret(f) });
+      }
+      for (const e of titles) {
+        for (const f of gitleaks(args.gitleaks, e.text)) hits.push({ place: `the pull request's title before ${e.at}`, cls: "secret", what: secret(f) });
+      }
+      for (const e of earlier.body) {
+        for (const f of gitleaks(args.gitleaks, e.text)) {
+          if (freshLine(e.text, f.StartLine)) hits.push({ place: `the pull request's body as it was at ${e.at}, line ${f.StartLine}`, cls: "secret", what: secret(f) });
+        }
       }
       for (const c of commits) {
         for (const f of gitleaks(args.gitleaks, c.msg)) {
@@ -343,7 +503,8 @@ export function run(argv, env, out = console.log) {
     const at = h.file ? ` file=${escape(h.file, true)},line=${h.line},` : " ";
     out(`::error${at}title=public-text ${h.cls}::${escape(h.place)}: ${escape(h.what)}`);
   }
-  const scope = `${files.length} files, the title, the body and ${commits.length} commits' messages and identities${args.gitleaks ? ", with gitleaks" : ", without gitleaks"}`;
+  const revs = earlier.title.length + earlier.body.length;
+  const scope = `${files.length} files, the title, the body and ${commits.length} commits' messages, identities and patches, and ${revs} earlier revisions of the title and body${args.gitleaks ? ", with gitleaks" : ", without gitleaks"}`;
   const counts = {};
   for (const h of hits) counts[h.cls] = (counts[h.cls] ?? 0) + 1;
   const tally = Object.entries(counts)
@@ -356,5 +517,15 @@ export function run(argv, env, out = console.log) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  process.exitCode = run(process.argv.slice(2), process.env);
+  let revisions;
+  let read = true;
+  if (process.env.GITHUB_ACTIONS === "true") {
+    try {
+      revisions = await fetchRevisions(process.env);
+    } catch (e) {
+      console.log(`::error title=public-text::the check could not run, so nothing was checked: ${escape(e.message.split("\n")[0])}`);
+      read = false;
+    }
+  }
+  process.exitCode = read ? run(process.argv.slice(2), process.env, console.log, revisions) : 2;
 }

@@ -1,6 +1,8 @@
 # public-text: a check that every public Birdtable library's CI calls on each pull request. It reads
 # the text the pull request would publish: the lines its diff adds and the paths it touches, its title
-# and body, and the message of every commit from the merge base to the head. It is red when any of
+# and body and every earlier title and body revision GitHub keeps, and the message, identities and own
+# patch of every commit from the merge base to the head, so a line a later commit or edit removes is
+# still read where it stays public. It is red when any of
 # them holds a home folder path, an email address that is neither a no-reply one nor a reserved name,
 # a decision id, a session link, an agent name, a private tracker's issue or a private repository's
 # url, or a secret that gitleaks finds. The patterns are public-text/patterns.json in this
@@ -22,7 +24,10 @@
 #
 # Never under pull_request_target: the first step refuses any event but pull_request. The workflow
 # holds no secret, its token reads contents alone, and it runs nothing from the pull request: git
-# reads the clone, and check.mjs and gitleaks read text. The title and body reach the check through
+# reads the clone, and check.mjs and gitleaks read text. The check step is given the job's own token,
+# GITHUB_TOKEN, which the runner masks, to read the pull request's earlier titles and body revisions
+# from GitHub's GraphQL API; that read needs no permission beyond the contents: read above, so a
+# caller grants nothing more. A run that cannot read them is red, never one read as clean. The title and body reach the check through
 # the event's file, never through an expression in a script and never through env, which the runner
 # prints. A hit names its place (a file and line, the title, a line of the body, or a commit) and its
 # class, never the text it matched, so the log doesn't publish that text a second time. The public
@@ -102,6 +107,9 @@ jobs:
           tar -xzf gitleaks.tar.gz gitleaks
           ./gitleaks version
       # check.mjs reads the title, body and shas from the event's file, GITHUB_EVENT_PATH. They are not
-      # passed in env, because the runner prints a step's env in the log.
+      # passed in env, because the runner prints a step's env in the log. The token is: the runner
+      # masks it, and check.mjs sends it only to GITHUB_GRAPHQL_URL, over https.
       - name: check
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: node check/public-text/check.mjs --patterns check/public-text/patterns.json --repo pr --gitleaks "$RUNNER_TEMP/gitleaks/gitleaks"
