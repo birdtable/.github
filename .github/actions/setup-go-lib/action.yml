@@ -18,6 +18,12 @@ inputs:
   tools-lock:
     description: The tools' lock file, in working-directory. A job with none gets no tools.
     default: tools.lock
+  scope:
+    description: >-
+      Whose cache entry this is, in its key: the job's id when empty, so each job of a workflow
+      keeps what it builds, and main's run of a job writes the entry the same job reads on a pull
+      request. Letters, digits, dot, dash and underscore.
+    default: ''
 
 outputs:
   go-version:
@@ -45,9 +51,11 @@ runs:
         cache: false
 
     # The folders the cache holds: the module cache, the build cache, and the tools built from
-    # source, each under its name and version. The key is the system, the architecture, Go's version
-    # and every .sum and tools.lock of the library, so a changed module or pin starts a new entry;
-    # its restore-key takes the newest entry of the same system, architecture and Go.
+    # source, each under its name and version. The key is the scope (the job's id, unless named),
+    # the system, the architecture, Go's version and every .sum and tools.lock of the library, so a
+    # changed module or pin starts a new entry; its restore-key takes the newest entry of the same
+    # scope, system, architecture and Go. Without the scope, a library's jobs on one system would
+    # share one entry, and whichever job saved it first would leave the others its builds alone.
     - name: paths
       id: paths
       shell: bash
@@ -57,15 +65,20 @@ runs:
         RUNNER_ARCH_NAME: ${{ runner.arch }}
         DIR: ${{ inputs.working-directory }}
         LOCK: ${{ inputs.tools-lock }}
+        SCOPE: ${{ inputs.scope || github.job }}
       run: |
         echo "at=$(date +%s)" >> "$GITHUB_OUTPUT"
+        if ! [[ $SCOPE =~ ^[A-Za-z0-9._-]+$ ]]; then
+          echo "::error title=setup-go-lib::the scope $SCOPE is not letters, digits, dot, dash and underscore"
+          exit 1
+        fi
         # hashFiles' patterns, from the workspace: bare ones for the workspace itself.
         sums="$DIR/**/*.sum" lock="$DIR/$LOCK"
         if [ "$DIR" = . ]; then sums="**/*.sum" lock="$LOCK"; fi
         goversion=$(go env GOVERSION)
         built="$(go env GOPATH)/setup-go-lib"
         bin="$RUNNER_TEMP/setup-go-lib/bin"
-        prefix="setup-go-lib-v1-$RUNNER_OS_NAME-$RUNNER_ARCH_NAME-$goversion-"
+        prefix="setup-go-lib-v1-$SCOPE-$RUNNER_OS_NAME-$RUNNER_ARCH_NAME-$goversion-"
         {
           echo "go-version=$goversion"
           echo "built=$built"

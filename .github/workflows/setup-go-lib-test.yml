@@ -80,6 +80,14 @@ jobs:
           echo "$line"
           echo "$line" >> "$GITHUB_STEP_SUMMARY"
 
+      # Each job keeps its own entry: this one's key starts with its id, go-proc.
+      - name: the entry is this job's
+        run: |
+          case "$SETUP_GO_LIB_KEY" in
+            setup-go-lib-v1-go-proc-"$RUNNER_OS"-*) echo "key $SETUP_GO_LIB_KEY" ;;
+            *) echo "::error title=setup-go-lib-test::the key $SETUP_GO_LIB_KEY is not go-proc's"; exit 1 ;;
+          esac
+
       - id: save
         uses: ./.setup-go-lib/.github/actions/setup-go-lib/save
 
