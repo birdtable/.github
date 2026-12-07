@@ -34,5 +34,4 @@ useDefault = true
 description = "one whole Go checksum line in a go.sum, go.work.sum or tools .sum file"
 targetRules = ["generic-api-key"]
 regexTarget = "line"
-regexes = ['''^\n?[A-Za-z0-9._~+/-]+ v[A-Za-z0-9.+-]+(?:/go\.mod)? h1:[A-Za-z0-9+/]{43}=
-'']
+regexes = ['''^\n?[A-Za-z0-9._~+/-]+ v[A-Za-z0-9.+-]+(?:/go\.mod)? h1:[A-Za-z0-9+/]{43}=$''']
