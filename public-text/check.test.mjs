@@ -11,7 +11,7 @@ import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
-import { load, run, scan, scanDiff, testdataPath, unquote } from "./check.mjs";
+import { fetchRevisions, load, readRevisions, run, scan, scanDiff, testdataPath, unquote } from "./check.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const patterns = join(here, "patterns.json");
@@ -256,9 +256,9 @@ function repo(files, message, who = {}) {
   return { dir, base, head: git("rev-parse", "HEAD").trim() };
 }
 
-function check(r, env, extra = []) {
+function check(r, env, extra = [], revisions = undefined) {
   const lines = [];
-  const code = run(["--patterns", patterns, "--repo", r.dir, ...extra], { BASE_SHA: r.base, HEAD_SHA: r.head, ...env }, (l) => lines.push(l));
+  const code = run(["--patterns", patterns, "--repo", r.dir, ...extra], { BASE_SHA: r.base, HEAD_SHA: r.head, ...env }, (l) => lines.push(l), revisions);
   return { code, out: lines.join("\n") };
 }
 
@@ -266,7 +266,7 @@ test("run: a clean pull request is 0", () => {
   const r = repo({ "a.txt": "nothing here\n" }, "add a.txt");
   const { code, out } = check(r, { PR_TITLE: "Add a.txt", PR_BODY: "Adds it.", GITHUB_EVENT_NAME: "pull_request" });
   assert.equal(code, 0, out);
-  assert.match(out, /public-text: no hits over 1 files, the title, the body and 1 commits' messages and identities, without gitleaks/);
+  assert.match(out, /public-text: no hits over 1 files, the title, the body and 1 commits' messages, identities and patches, and 0 earlier revisions of the title and body, without gitleaks/);
 });
 
 test("run: hits in a file, the title, the body and a message are 1, each named by place and class, never by text", () => {
@@ -356,7 +356,7 @@ test("run: each commit's author and committer are checked, and named by place, n
   assert.equal(code, 1, out);
   assert.match(out, new RegExp(`::error title=public-text email::commit ${r.head}, author: an email address`));
   assert.match(out, new RegExp(`::error title=public-text agent::commit ${r.head}, committer: an agent name`));
-  assert.match(out, /public-text: 2 hits \(email 1, agent 1\) over 1 files, the title, the body and 1 commits' messages and identities/);
+  assert.match(out, /public-text: 2 hits \(email 1, agent 1\) over 1 files, the title, the body and 1 commits' messages, identities and patches/);
   for (const t of [mail, agent]) assert.ok(!out.includes(t), `the log holds ${t}`);
   // A no-reply author and committer are clean.
   assert.equal(check(repo({ "a.txt": "x\n" }, "m", { GIT_AUTHOR_EMAIL: "noreply@github.com" }), {}).code, 0);
@@ -382,22 +382,28 @@ test("run: in Actions the pull request comes from the event's file, never from t
     writeFileSync(f, JSON.stringify({ pull_request }));
     return { GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "pull_request", GITHUB_EVENT_PATH: f };
   };
+  const none = { title: [], body: [] };
+  const ck = (env) => check(r, env, [], none);
   const agent = j("console", "-99");
   const pr = { base: { sha: r.base }, head: { sha: r.head }, title: "t", body: null };
   // The event's title is read, and the environment's clean one is not.
-  const hit = check(r, { ...event({ ...pr, title: `as ${agent}` }), PR_TITLE: "clean", PR_BODY: "clean" });
+  const hit = ck({ ...event({ ...pr, title: `as ${agent}` }), PR_TITLE: "clean", PR_BODY: "clean" });
   assert.equal(hit.code, 1, hit.out);
   assert.match(hit.out, /::error title=public-text agent::the pull request's title: an agent name/);
   assert.ok(!hit.out.includes(agent));
   // A null body is an empty one.
-  assert.equal(check(r, event(pr)).code, 0);
+  assert.equal(ck(event(pr)).code, 0);
+  // In Actions, a run not given the pull request's earlier revisions reads nothing.
+  const unread = check(r, event(pr));
+  assert.equal(unread.code, 2, unread.out);
+  assert.match(unread.out, /the pull request's earlier revisions were not read/);
   // The event's shas are read, and the environment's are not.
-  assert.equal(check(r, event({ ...pr, head: { sha: "HEAD" } })).code, 2);
-  assert.equal(check(r, event({ ...pr, base: undefined })).code, 2);
-  assert.equal(check(r, event({ ...pr, title: 7 })).code, 2);
-  assert.equal(check(r, event(null)).code, 2);
-  assert.equal(check(r, { GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "pull_request" }).code, 2);
-  assert.equal(check(r, { ...event(pr), GITHUB_EVENT_PATH: join(dir, "none.json") }).code, 2);
+  assert.equal(ck(event({ ...pr, head: { sha: "HEAD" } })).code, 2);
+  assert.equal(ck(event({ ...pr, base: undefined })).code, 2);
+  assert.equal(ck(event({ ...pr, title: 7 })).code, 2);
+  assert.equal(ck(event(null)).code, 2);
+  assert.equal(ck({ GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "pull_request" }).code, 2);
+  assert.equal(ck({ ...event(pr), GITHUB_EVENT_PATH: join(dir, "none.json") }).code, 2);
 });
 
 test("run: anything but a pull_request event, a bad sha, a bad patterns file or bad arguments are 2", () => {
@@ -454,7 +460,7 @@ test("run: gitleaks's findings in the diff, the title, the body and a message ar
     /::error title=public-text secret::the pull request's title: a secret/,
     /::error title=public-text secret::the pull request's body, line 2: a secret/,
     new RegExp(`::error title=public-text secret::commit ${r.head}, message line 3: a secret`),
-    /public-text: 4 hits \(secret 4\) over 2 files, the title, the body and 1 commits' messages and identities, with gitleaks/,
+    /public-text: 4 hits \(secret 4\) over 2 files, the title, the body and 1 commits' messages, identities and patches, and 0 earlier revisions of the title and body, with gitleaks/,
   ]) {
     assert.match(out, w);
   }
@@ -618,6 +624,226 @@ test("run: the real gitleaks allows a linter list in a golangci-lint plugin's te
   assert.ok(!out.includes(`file=${td}/basic/response.json,`), out);
   assert.match(out, new RegExp(`public-text: ${want.length} hits \\(secret ${want.length}\\)`));
   assert.ok(!out.includes(hex) && !out.includes(mixed), "the log holds the secret");
+});
+
+// history is a repository with one commit on main, and the means to add more: git, run in it, and
+// put, which writes a file and stages every change.
+function history() {
+  const dir = mkdtempSync(join(tmpdir(), "public-text-test-"));
+  const git = (...a) =>
+    execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main", ...a], {
+      encoding: "utf8",
+    }).trim();
+  const put = (p, text) => {
+    mkdirSync(dirname(join(dir, p)), { recursive: true });
+    writeFileSync(join(dir, p), text);
+    git("add", "-A");
+  };
+  git("init", "-q");
+  put("README", "base\n");
+  git("commit", "-q", "-m", "base");
+  return { dir, git, put };
+}
+
+test("run: a planted name a later commit removes is 1, read in the commit that added it, and a clean history is 0", () => {
+  const home = j("/ho", "me/fixture/");
+  const agent = j("console", "-99");
+  const { dir, git, put } = history();
+  const base = git("rev-parse", "HEAD");
+  put("a.txt", `keep\n${home}\n`);
+  git("commit", "-q", "-m", "one");
+  const one = git("rev-parse", "HEAD");
+  put("a.txt", "keep\n");
+  put(j("dir/", agent, ".txt"), `${home}\n`);
+  git("commit", "-q", "-m", "two");
+  const two = git("rev-parse", "HEAD");
+  git("rm", "-q", j("dir/", agent, ".txt"));
+  put("dir/b.txt", "x\n");
+  git("commit", "-q", "-m", "three");
+  const { code, out } = check({ dir, base, head: git("rev-parse", "HEAD") }, {});
+  assert.equal(code, 1, out);
+  for (const w of [
+    new RegExp(`::error title=public-text home::commit ${one}, a\\.txt, line 2: a home folder path`),
+    new RegExp(`::error title=public-text agent::commit ${two}, the path of file 2 of its patch: an agent name`),
+    new RegExp(`::error title=public-text home::commit ${two}, file 2 of its patch, line 1: a home folder path`),
+    /public-text: 3 hits \(home 2, agent 1\) over 2 files, the title, the body and 3 commits' messages, identities and patches/,
+  ]) {
+    assert.match(out, w);
+  }
+  for (const t of [home, agent]) assert.ok(!out.includes(t), `the log holds ${t}`);
+  // The same history with nothing planted is 0.
+  const c = history();
+  const cbase = c.git("rev-parse", "HEAD");
+  c.put("a.txt", "keep\nsoon gone\n");
+  c.git("commit", "-q", "-m", "one");
+  c.put("a.txt", "keep\n");
+  c.git("commit", "-q", "-m", "two");
+  const clean = check({ dir: c.dir, base: cbase, head: c.git("rev-parse", "HEAD") }, {});
+  assert.equal(clean.code, 0, clean.out);
+});
+
+test("run: a merge's own lines are read, and the base's commits a merge brings in are not read again", () => {
+  const dec = j("X", "D-9");
+  const agent = j("console", "-99");
+  const { dir, git, put } = history();
+  git("checkout", "-q", "-b", "work");
+  put("a.txt", "a\n");
+  git("commit", "-q", "-m", "a");
+  git("checkout", "-q", "main");
+  // The base's own commit, public already on the base: not this pull request's text.
+  put("b.txt", `${dec}\n`);
+  git("commit", "-q", "-m", `main\n\nas ${dec}`);
+  const base = git("rev-parse", "HEAD");
+  git("checkout", "-q", "work");
+  git("merge", "-q", "--no-ff", "--no-commit", "main");
+  put("c.txt", `${agent}\n`);
+  git("commit", "-q", "-m", "merge main");
+  const merge = git("rev-parse", "HEAD");
+  git("rm", "-q", "c.txt");
+  git("commit", "-q", "-m", "drop c.txt");
+  const { code, out } = check({ dir, base, head: git("rev-parse", "HEAD") }, {});
+  assert.equal(code, 1, out);
+  assert.match(out, new RegExp(`::error title=public-text agent::commit ${merge}, c\\.txt, line 1: an agent name`));
+  assert.match(out, /public-text: 1 hits \(agent 1\) over 1 files, the title, the body and 3 commits' messages, identities and patches/);
+  assert.ok(!out.includes(agent), "the log holds the name");
+});
+
+test("run: an earlier title or body revision that held a planted name is 1, named by its time, and the body's own lines once", () => {
+  const r = repo({ "a.txt": "x\n" }, "m");
+  const sess = j("session_", "014a3uhWBYey8jPfkQ93");
+  const agent = j("console", "-99");
+  const dec = j("X", "D-9");
+  const body = `Fixes it.\n\nnow ${dec}`;
+  const revisions = {
+    title: [
+      { at: "2026-12-07T08:00:00Z", text: `t ${agent}` },
+      { at: "2026-12-07T08:01:00Z", text: "t" },
+    ],
+    body: [
+      { at: "2026-12-07T08:00:00Z", text: `Fixes it.\r\n${sess}` },
+      { at: "2026-12-07T08:05:00.123Z", text: body },
+    ],
+  };
+  const { code, out } = check(r, { PR_TITLE: "t", PR_BODY: body }, [], revisions);
+  assert.equal(code, 1, out);
+  for (const w of [
+    /::error title=public-text decision::the pull request's body, line 3: a decision id/,
+    /::error title=public-text agent::the pull request's title before 2026-12-07T08:00:00Z: an agent name/,
+    /::error title=public-text session::the pull request's body as it was at 2026-12-07T08:00:00Z, line 2: a session link or id/,
+    /public-text: 3 hits \(decision 1, agent 1, session 1\) over 1 files, the title, the body and 1 commits' messages, identities and patches, and 4 earlier revisions of the title and body, without gitleaks/,
+  ]) {
+    assert.match(out, w);
+  }
+  for (const t of [sess, agent, dec]) assert.ok(!out.includes(t), `the log holds ${t}`);
+  // A history with nothing planted is 0.
+  const clean = { title: [{ at: "2026-12-07T08:00:00Z", text: "an older title" }], body: [{ at: "2026-12-07T08:00:00Z", text: "an older body" }] };
+  const ok = check(r, { PR_TITLE: "t", PR_BODY: "now" }, [], clean);
+  assert.equal(ok.code, 0, ok.out);
+  // Revisions run cannot read are 2.
+  for (const bad of [{ title: [] }, { title: [], body: [{ at: "yesterday", text: "x" }] }, { title: [{ at: "2026-12-07T08:00:00Z" }], body: [] }, null]) {
+    assert.equal(check(r, {}, [], bad).code, 2, JSON.stringify(bad));
+  }
+});
+
+test("run: gitleaks reads each commit's patch and each earlier revision, and names each by place", () => {
+  const bin = fake();
+  const { dir, git, put } = history();
+  const base = git("rev-parse", "HEAD");
+  put("a.txt", "one FAKE-SECRET\n");
+  git("commit", "-q", "-m", "one");
+  const one = git("rev-parse", "HEAD");
+  put("a.txt", "clean\n");
+  git("commit", "-q", "-m", "two");
+  const revisions = {
+    title: [{ at: "2026-12-07T08:00:00Z", text: "FAKE-SECRET" }],
+    body: [{ at: "2026-12-07T08:00:00Z", text: "x\nFAKE-SECRET\nkept FAKE-SECRET" }],
+  };
+  const { code, out } = check({ dir, base, head: git("rev-parse", "HEAD") }, { PR_TITLE: "t", PR_BODY: "kept FAKE-SECRET" }, ["--gitleaks", bin], revisions);
+  assert.equal(code, 1, out);
+  for (const w of [
+    new RegExp(`::error title=public-text secret::commit ${one}, a\\.txt, line 1: a secret \\(gitleaks rule fake-rule\\)`),
+    /::error title=public-text secret::the pull request's title before 2026-12-07T08:00:00Z: a secret/,
+    /::error title=public-text secret::the pull request's body as it was at 2026-12-07T08:00:00Z, line 2: a secret/,
+    /::error title=public-text secret::the pull request's body, line 1: a secret/,
+    /public-text: 4 hits \(secret 4\)/,
+  ]) {
+    assert.match(out, w);
+  }
+});
+
+// eventFile writes an event file whose pull request is node, and returns its path.
+function eventFile(node) {
+  const f = join(mkdtempSync(join(tmpdir(), "public-text-test-")), "event.json");
+  writeFileSync(f, JSON.stringify({ pull_request: node }));
+  return f;
+}
+
+test("fetchRevisions reads every page of the body's edits and the title's renames, and refuses what it cannot read", async () => {
+  const env = { GITHUB_EVENT_PATH: eventFile({ node_id: "PR_kwDOA1b2c3" }), GITHUB_TOKEN: "fixture", GITHUB_GRAPHQL_URL: "https://graphql.invalid/graphql" };
+  const pages = {
+    "userContentEdits:": { hasNextPage: true, endCursor: "c1", nodes: [{ editedAt: "2026-12-07T08:05:00Z", deletedAt: null, diff: "second" }] },
+    "userContentEdits:c1": {
+      hasNextPage: false,
+      endCursor: null,
+      nodes: [
+        { editedAt: "2026-12-07T08:01:00Z", deletedAt: "2026-12-07T08:02:00Z", diff: null },
+        { editedAt: "2026-12-07T08:00:00Z", deletedAt: null, diff: "first" },
+      ],
+    },
+    "timelineItems:": { hasNextPage: false, endCursor: null, nodes: [{ createdAt: "2026-12-07T08:03:00Z", previousTitle: "old title" }, {}] },
+  };
+  const calls = [];
+  const get = (answer) => async (url, init) => {
+    const q = JSON.parse(init.body);
+    calls.push({ url, auth: init.headers.authorization, id: q.variables.id });
+    const field = q.query.includes("userContentEdits") ? "userContentEdits" : "timelineItems";
+    return answer(field, q.variables.after ?? "");
+  };
+  const page = (field, after) => {
+    const p = pages[`${field}:${after}`];
+    return { ok: true, status: 200, json: async () => ({ data: { node: { [field]: { pageInfo: { hasNextPage: p.hasNextPage, endCursor: p.endCursor }, nodes: p.nodes } } } }) };
+  };
+  const got = await fetchRevisions(env, get(page));
+  assert.deepEqual(got, {
+    title: [{ at: "2026-12-07T08:03:00Z", text: "old title" }],
+    body: [
+      { at: "2026-12-07T08:05:00Z", text: "second" },
+      { at: "2026-12-07T08:00:00Z", text: "first" },
+    ],
+  });
+  assert.equal(calls.length, 3);
+  for (const c of calls) assert.deepEqual(c, { url: env.GITHUB_GRAPHQL_URL, auth: "bearer fixture", id: "PR_kwDOA1b2c3" });
+  // Every failure throws, and none says the token.
+  const answer = (v, status = 200) => get(() => ({ ok: status === 200, status, json: async () => v }));
+  const answerPage = (pageInfo, nodes) => get((field) => ({ ok: true, status: 200, json: async () => ({ data: { node: { [field]: { pageInfo, nodes } } } }) }));
+  const refused = [
+    [{ ...env, GITHUB_TOKEN: "" }, get(page)],
+    [{ ...env, GITHUB_GRAPHQL_URL: "http://graphql.invalid/graphql" }, get(page)],
+    [{ ...env, GITHUB_EVENT_PATH: eventFile({ node_id: "a b" }) }, get(page)],
+    [{ ...env, GITHUB_EVENT_PATH: undefined }, get(page)],
+    [env, answer({}, 403)],
+    [env, answer({ errors: [{ type: "FORBIDDEN", message: "x" }] })],
+    [env, answer({ data: { node: null } })],
+    [env, answerPage({ hasNextPage: true, endCursor: null }, [])],
+    [env, answerPage({ hasNextPage: false }, [{ editedAt: "now", deletedAt: null, diff: "x" }])],
+  ];
+  for (const [e, g] of refused) {
+    await assert.rejects(fetchRevisions(e, g), (err) => !err.message.includes("fixture"));
+  }
+  assert.deepEqual(readRevisions({ title: [], body: [] }), { title: [], body: [] });
+});
+
+test("fetchRevisions reads this pull request's history with the job's own token", async (t) => {
+  if (process.env.GITHUB_EVENT_NAME !== "pull_request") {
+    t.diagnostic("not a pull_request run, so there is no pull request to read");
+    return;
+  }
+  assert.ok(process.env.GITHUB_TOKEN, "a pull_request run is given GITHUB_TOKEN, so this test can read its own pull request");
+  const got = await fetchRevisions(process.env);
+  const body = (JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8")).pull_request.body ?? "").replace(/\r\n/g, "\n");
+  // An edited body's history holds the body as it is now; one never edited has no history.
+  if (got.body.length > 0) assert.ok(got.body.some((e) => e.text.replace(/\r\n/g, "\n") === body), "no revision is the body as it is now");
+  t.diagnostic(`${got.body.length} body revisions and ${got.title.length} earlier titles`);
 });
 
 test("the workflow and its test fetch the same gitleaks", () => {

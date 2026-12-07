@@ -1,6 +1,8 @@
 # Runs public-text's own tests (public-text/check.test.mjs) on every pull request and push to main
 # that touches the check, with the same gitleaks that public-text.yml fetches. It holds no secret,
-# and its token reads contents alone.
+# and its token reads contents alone. On a pull request, one test reads that pull request's own body
+# revisions with the token, as public-text.yml's check step does, so a token that reads contents
+# alone is shown to be enough.
 name: public-text-test
 
 on:
@@ -48,6 +50,8 @@ jobs:
           ./gitleaks version
       # CI is set on every runner, so a test that needs gitleaks fails rather than passing without it.
       - name: node --test
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           node --version
           GITLEAKS="$RUNNER_TEMP/gitleaks/gitleaks" node --test public-text/check.test.mjs
