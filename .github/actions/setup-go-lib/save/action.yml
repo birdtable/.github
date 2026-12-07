@@ -1,11 +1,13 @@
 # setup-go-lib/save: the last step of a job that ran setup-go-lib. It writes the cache under the key
 # setup-go-lib restored, and only from main, on a schedule or a dispatch: a pull request, a push or a
 # tag reads the cache and never writes it, so no branch's run can put what main's runs then read.
-# The gate reads the run's ref, not what the job built: a job that checks out a commit an input
-# names, as a release tier or a dispatch at any sha does, builds that commit's code on main's ref,
-# and does not end with this step. An exact hit is not written again. The step says which it did, in the log and the job summary.
+# It writes only when the workspace's checkout is the run's own commit, GITHUB_SHA: a job that
+# checks out a commit an input names, as a release tier or a dispatch at any sha does, builds that
+# commit's code on main's ref, and its save writes nothing (gate.sh). Such a job still does not end
+# with this step, as a library's checkout of another commit in a subfolder is not seen. An exact
+# hit is not written again. The step says which it did, in the log and the job summary.
 name: setup-go-lib/save
-description: Write setup-go-lib's cache, only from main on a schedule or a dispatch.
+description: Write setup-go-lib's cache, only from main's own commit on a schedule or a dispatch.
 
 outputs:
   saved:
@@ -21,25 +23,10 @@ runs:
       env:
         REF: ${{ github.ref }}
         EVENT: ${{ github.event_name }}
-      run: |
-        if [ -z "${SETUP_GO_LIB_KEY:-}" ]; then
-          echo "::error title=setup-go-lib/save::no setup-go-lib step ran in this job"
-          exit 1
-        fi
-        save=false
-        why="$EVENT on $REF reads the cache only"
-        if [ "$REF" = refs/heads/main ] && { [ "$EVENT" = schedule ] || [ "$EVENT" = workflow_dispatch ]; }; then
-          if [ "$SETUP_GO_LIB_HIT" = exact ]; then
-            why="the cache has $SETUP_GO_LIB_KEY already"
-          else
-            save=true
-            why="main's $EVENT writes $SETUP_GO_LIB_KEY"
-          fi
-        fi
-        echo "save=$save" >> "$GITHUB_OUTPUT"
-        echo "setup-go-lib/save: $why"
-        echo "setup-go-lib/save: $why" >> "$GITHUB_STEP_SUMMARY"
-        echo "at=$(date +%s)" >> "$GITHUB_OUTPUT"
+        SHA: ${{ github.sha }}
+        WORKSPACE: ${{ github.workspace }}
+        GATE_SH: ${{ github.action_path }}/gate.sh
+      run: bash "$GATE_SH"
 
     - name: save the cache
       id: save

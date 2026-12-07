@@ -1,5 +1,5 @@
 # Runs setup-go-lib (.github/actions/setup-go-lib) on every pull request and push to main that
-# touches it, and on a dispatch. Two rows:
+# touches it, and on a dispatch. Three rows:
 #
 #   go-proc     on Linux, macOS and Windows, sets go-proc up at a pinned commit, with go-proc's tools
 #               from testdata/go-proc.tools.lock, then builds and vets it, runs each tool, and ends
@@ -7,6 +7,8 @@
 #               whole: the summary gives each phase's seconds, cold and warm. On any other run, a
 #               pull request's above all, the save must write nothing.
 #   wrong-sha   the same lock with one digit of one sha256 changed is red, for that reason.
+#   other-sha   the save's gate, given main's ref and a dispatch, saves nothing when the workspace's
+#               checkout is another commit than the run's, and saves when it is the run's own.
 #
 # It holds no secret, and its token reads contents alone.
 name: setup-go-lib-test
@@ -46,23 +48,27 @@ jobs:
       run:
         shell: bash
     steps:
-      # The library at the workspace's root, as a library's own job has it, and this repo beside it.
+      # This repo at the workspace's root, at the run's own commit, as the save's gate wants it, and
+      # the library in go-proc/ at its pinned commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: birdtable/go-proc
           ref: ${{ env.GO_PROC_SHA }}
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: .setup-go-lib
+          path: go-proc
           persist-credentials: false
       - name: go-proc's tools.lock
-        run: cp .setup-go-lib/.github/actions/setup-go-lib/testdata/go-proc.tools.lock tools.lock
+        run: cp .github/actions/setup-go-lib/testdata/go-proc.tools.lock go-proc/tools.lock
 
       - id: setup
-        uses: ./.setup-go-lib/.github/actions/setup-go-lib
+        uses: ./.github/actions/setup-go-lib
+        with:
+          working-directory: go-proc
 
       - name: build, vet and each tool
+        working-directory: go-proc
         env:
           HIT: ${{ steps.setup.outputs.cache-hit }}
         run: |
@@ -89,7 +95,7 @@ jobs:
           esac
 
       - id: save
-        uses: ./.setup-go-lib/.github/actions/setup-go-lib/save
+        uses: ./.github/actions/setup-go-lib/save
 
       # A pull request, a push, and a dispatch of any branch but main.
       - name: a run but main's schedule or dispatch saves nothing
@@ -152,3 +158,50 @@ jobs:
             exit 1
           fi
           echo "red: $want"
+
+  # A dispatch on main whose job checks out a commit an input names, as a release tier does, must
+  # not save what it built into main's scope. The gate is run as save runs it, with main's ref and
+  # a dispatch given to it, so no pull request can make it write: the cache is never touched.
+  other-sha:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: birdtable/go-proc
+          ref: ${{ env.GO_PROC_SHA }}
+          path: other
+          persist-credentials: false
+
+      - name: main's dispatch saves nothing from another commit, and saves from its own
+        env:
+          REF: refs/heads/main
+          EVENT: workflow_dispatch
+          SHA: ${{ github.sha }}
+          SETUP_GO_LIB_KEY: setup-go-lib-v1-other-sha
+          SETUP_GO_LIB_HIT: miss
+          GATE_SH: .github/actions/setup-go-lib/save/gate.sh
+        run: |
+          gate() {
+            out="$RUNNER_TEMP/gate-$1"
+            : > "$out"
+            WORKSPACE="$2" GITHUB_OUTPUT="$out" GITHUB_STEP_SUMMARY=/dev/null bash "$GATE_SH" >&2 || exit 1
+            sed -n 's/^save=//p' "$out"
+          }
+          saved=$(gate other "$GITHUB_WORKSPACE/other")
+          if [ "$saved" != false ]; then
+            echo "::error title=setup-go-lib-test::a main dispatch that checked out $GO_PROC_SHA, not $SHA, would save (save=$saved)"
+            exit 1
+          fi
+          saved=$(gate own "$GITHUB_WORKSPACE")
+          if [ "$saved" != true ]; then
+            echo "::error title=setup-go-lib-test::a main dispatch at its own commit $SHA would not save (save=$saved)"
+            exit 1
+          fi
+          echo "another commit saves nothing, the run's own commit saves"

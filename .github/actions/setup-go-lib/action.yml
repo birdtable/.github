@@ -1,7 +1,8 @@
 # setup-go-lib: one setup for a Go library's CI job. It sets up Go, restores the module cache, the
 # build cache and the tools built from source, and puts each tool tools.lock pins on PATH, as a
 # release binary checked against its sha256 or built once into the cache. A job that runs on main
-# by schedule or by hand ends with setup-go-lib/save, which writes the cache; nothing else does.
+# by schedule or by hand, at its own commit, ends with setup-go-lib/save, which writes the cache;
+# nothing else does.
 # Each phase's seconds go to the log and the job summary.
 #
 # Every value reaches the shell through env, never through an expression in a script.
