@@ -1,7 +1,9 @@
 # setup-go-lib/save: the last step of a job that ran setup-go-lib. It writes the cache under the key
 # setup-go-lib restored, and only from main, on a schedule or a dispatch: a pull request, a push or a
 # tag reads the cache and never writes it, so no branch's run can put what main's runs then read.
-# An exact hit is not written again. The step says which it did, in the log and the job summary.
+# The gate reads the run's ref, not what the job built: a job that checks out a commit an input
+# names, as a release tier or a dispatch at any sha does, builds that commit's code on main's ref,
+# and does not end with this step. An exact hit is not written again. The step says which it did, in the log and the job summary.
 name: setup-go-lib/save
 description: Write setup-go-lib's cache, only from main on a schedule or a dispatch.
 
