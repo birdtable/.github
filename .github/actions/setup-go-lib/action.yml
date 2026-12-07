@@ -1,0 +1,162 @@
+# setup-go-lib: one setup for a Go library's CI job. It sets up Go, restores the module cache, the
+# build cache and the tools built from source, and puts each tool tools.lock pins on PATH, as a
+# release binary checked against its sha256 or built once into the cache. A job that runs on main
+# by schedule or by hand, at its own commit, ends with setup-go-lib/save, which writes the cache;
+# nothing else does.
+# Each phase's seconds go to the log and the job summary.
+#
+# Every value reaches the shell through env, never through an expression in a script.
+name: setup-go-lib
+description: Go, a cache read on every run and written only from main, and tools pinned by sha256.
+
+inputs:
+  working-directory:
+    description: The library's folder, which holds go.mod, its go.sum files and tools.lock.
+    default: .
+  go-version-file:
+    description: The file actions/setup-go reads the Go version from, in working-directory.
+    default: go.mod
+  tools-lock:
+    description: The tools' lock file, in working-directory. A job with none gets no tools.
+    default: tools.lock
+  scope:
+    description: >-
+      Whose cache entry this is, in its key: the job's id when empty, so each job of a workflow
+      keeps what it builds, and main's run of a job writes the entry the same job reads on a pull
+      request. Letters, digits, dot, dash and underscore.
+    default: ''
+
+outputs:
+  go-version:
+    description: The Go version set up, as go env GOVERSION prints it.
+    value: ${{ steps.paths.outputs.go-version }}
+  cache-hit:
+    description: exact, partial (a restore-key's entry) or miss.
+    value: ${{ steps.hit.outputs.hit }}
+  tools-dir:
+    description: The folder that holds each tool, on PATH.
+    value: ${{ steps.paths.outputs.bin }}
+
+runs:
+  using: composite
+  steps:
+    - name: start the timer
+      id: t0
+      shell: bash
+      run: echo "at=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+    # cache: false: the cache is this action's, keyed and written as below.
+    - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      with:
+        go-version-file: ${{ inputs.working-directory }}/${{ inputs.go-version-file }}
+        cache: false
+
+    # The folders the cache holds: the module cache, the build cache, and the tools built from
+    # source, each under its name and version. The key is the scope (the job's id, unless named),
+    # the system, the architecture, Go's version and every .sum and tools.lock of the library, so a
+    # changed module or pin starts a new entry; its restore-key takes the newest entry of the same
+    # scope, system, architecture and Go. Without the scope, a library's jobs on one system would
+    # share one entry, and whichever job saved it first would leave the others its builds alone.
+    - name: paths
+      id: paths
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        RUNNER_OS_NAME: ${{ runner.os }}
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+        DIR: ${{ inputs.working-directory }}
+        LOCK: ${{ inputs.tools-lock }}
+        SCOPE: ${{ inputs.scope || github.job }}
+      run: |
+        echo "at=$(date +%s)" >> "$GITHUB_OUTPUT"
+        if ! [[ $SCOPE =~ ^[A-Za-z0-9._-]+$ ]]; then
+          echo "::error title=setup-go-lib::the scope $SCOPE is not letters, digits, dot, dash and underscore"
+          exit 1
+        fi
+        # hashFiles' patterns, from the workspace: bare ones for the workspace itself.
+        sums="$DIR/**/*.sum" lock="$DIR/$LOCK"
+        if [ "$DIR" = . ]; then sums="**/*.sum" lock="$LOCK"; fi
+        goversion=$(go env GOVERSION)
+        built="$(go env GOPATH)/setup-go-lib"
+        bin="$RUNNER_TEMP/setup-go-lib/bin"
+        prefix="setup-go-lib-v1-$SCOPE-$RUNNER_OS_NAME-$RUNNER_ARCH_NAME-$goversion-"
+        {
+          echo "go-version=$goversion"
+          echo "built=$built"
+          echo "bin=$bin"
+          echo "prefix=$prefix"
+          echo "sums=$sums"
+          echo "lock=$lock"
+          echo "paths<<SETUP_GO_LIB_PATHS"
+          go env GOMODCACHE
+          go env GOCACHE
+          echo "$built"
+          echo "SETUP_GO_LIB_PATHS"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: key
+      id: key
+      shell: bash
+      env:
+        KEY: ${{ steps.paths.outputs.prefix }}${{ hashFiles(steps.paths.outputs.sums, steps.paths.outputs.lock) }}
+      run: echo "key=$KEY" >> "$GITHUB_OUTPUT"
+
+    - name: restore the cache
+      id: restore
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.paths.outputs.paths }}
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: ${{ steps.paths.outputs.prefix }}
+
+    # The save action reads what it saves from here: the key, the folders, and whether the entry
+    # restored is the key's own, which a cache never writes twice.
+    - name: hit
+      id: hit
+      shell: bash
+      env:
+        EXACT: ${{ steps.restore.outputs.cache-hit }}
+        MATCHED: ${{ steps.restore.outputs.cache-matched-key }}
+        KEY: ${{ steps.key.outputs.key }}
+        PATHS: ${{ steps.paths.outputs.paths }}
+      run: |
+        hit=miss
+        if [ "$EXACT" = true ]; then
+          hit=exact
+        elif [ -n "$MATCHED" ]; then
+          hit=partial
+        fi
+        echo "hit=$hit" >> "$GITHUB_OUTPUT"
+        echo "at=$(date +%s)" >> "$GITHUB_OUTPUT"
+        {
+          echo "SETUP_GO_LIB_KEY=$KEY"
+          echo "SETUP_GO_LIB_HIT=$hit"
+          echo "SETUP_GO_LIB_PATHS<<SETUP_GO_LIB_PATHS"
+          printf '%s\n' "$PATHS"
+          echo "SETUP_GO_LIB_PATHS"
+        } >> "$GITHUB_ENV"
+
+    - name: tools
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        LOCK: ${{ inputs.tools-lock }}
+        BIN: ${{ steps.paths.outputs.bin }}
+        BUILT: ${{ steps.paths.outputs.built }}
+        TOOLS_SH: ${{ github.action_path }}/tools.sh
+        RED_FILE: ${{ runner.temp }}/setup-go-lib/red
+      run: bash "$TOOLS_SH"
+
+    - name: the setup's seconds
+      shell: bash
+      env:
+        T0: ${{ steps.t0.outputs.at }}
+        T1: ${{ steps.paths.outputs.at }}
+        T2: ${{ steps.hit.outputs.at }}
+        HIT: ${{ steps.hit.outputs.hit }}
+        GO_VERSION: ${{ steps.paths.outputs.go-version }}
+      run: |
+        t3=$(date +%s)
+        line="setup-go-lib: $GO_VERSION $((T1 - T0))s, cache restore $((T2 - T1))s ($HIT), tools $((t3 - T2))s, in all $((t3 - T0))s"
+        echo "$line"
+        echo "$line" >> "$GITHUB_STEP_SUMMARY"

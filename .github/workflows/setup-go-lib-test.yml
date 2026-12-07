@@ -1,0 +1,207 @@
+# Runs setup-go-lib (.github/actions/setup-go-lib) on every pull request and push to main that
+# touches it, and on a dispatch. Three rows:
+#
+#   go-proc     on Linux, macOS and Windows, sets go-proc up at a pinned commit, with go-proc's tools
+#               from testdata/go-proc.tools.lock, then builds and vets it, runs each tool, and ends
+#               with setup-go-lib/save. A dispatch on main writes the cache and the next one reads it
+#               whole: the summary gives each phase's seconds, cold and warm. On any other run, a
+#               pull request's above all, the save must write nothing.
+#   wrong-sha   the same lock with one digit of one sha256 changed is red, for that reason.
+#   other-sha   the save's gate, given main's ref and a dispatch, saves nothing when the workspace's
+#               checkout is another commit than the run's, and saves when it is the run's own.
+#
+# It holds no secret, and its token reads contents alone.
+name: setup-go-lib-test
+
+on:
+  pull_request:
+    paths:
+      - '.github/actions/setup-go-lib/**'
+      - '.github/workflows/setup-go-lib-test.yml'
+  push:
+    branches: [main]
+    paths:
+      - '.github/actions/setup-go-lib/**'
+      - '.github/workflows/setup-go-lib-test.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: setup-go-lib-test-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # go-proc's main at the time of writing: any commit of it serves, so long as it is fixed.
+  GO_PROC_SHA: 965ff36b5a5e4d88508b2211d3e67c72a6fd65b7
+
+jobs:
+  go-proc:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # This repo at the workspace's root, at the run's own commit, as the save's gate wants it, and
+      # the library in go-proc/ at its pinned commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: birdtable/go-proc
+          ref: ${{ env.GO_PROC_SHA }}
+          path: go-proc
+          persist-credentials: false
+      - name: go-proc's tools.lock
+        run: cp .github/actions/setup-go-lib/testdata/go-proc.tools.lock go-proc/tools.lock
+
+      - id: setup
+        uses: ./.github/actions/setup-go-lib
+        with:
+          working-directory: go-proc
+
+      - name: build, vet and each tool
+        working-directory: go-proc
+        env:
+          HIT: ${{ steps.setup.outputs.cache-hit }}
+        run: |
+          t0=$(date +%s)
+          go build ./...
+          t1=$(date +%s)
+          go vet ./...
+          t2=$(date +%s)
+          golangci-lint version
+          gotestsum --version
+          govulncheck -version
+          command -v apidiff
+          t3=$(date +%s)
+          line="go-proc ($HIT): build $((t1 - t0))s, vet $((t2 - t1))s, tools $((t3 - t2))s"
+          echo "$line"
+          echo "$line" >> "$GITHUB_STEP_SUMMARY"
+
+      # Each job keeps its own entry: this one's key starts with its id, go-proc.
+      - name: the entry is this job's
+        run: |
+          case "$SETUP_GO_LIB_KEY" in
+            setup-go-lib-v1-go-proc-"$RUNNER_OS"-*) echo "key $SETUP_GO_LIB_KEY" ;;
+            *) echo "::error title=setup-go-lib-test::the key $SETUP_GO_LIB_KEY is not go-proc's"; exit 1 ;;
+          esac
+
+      - id: save
+        uses: ./.github/actions/setup-go-lib/save
+
+      # A pull request, a push, and a dispatch of any branch but main.
+      - name: a run but main's schedule or dispatch saves nothing
+        if: ${{ !(github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) }}
+        env:
+          SAVED: ${{ steps.save.outputs.saved }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          if [ "$SAVED" != false ]; then
+            echo "::error title=setup-go-lib-test::$EVENT on $REF wrote the cache (saved=$SAVED)"
+            exit 1
+          fi
+          echo "$EVENT on $REF read the cache and wrote nothing"
+
+  wrong-sha:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      DIR: .github/actions/setup-go-lib/testdata/wrong-sha
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # go-proc's lock with the first digit of gotestsum's linux/amd64 sha256 changed, 1 to 0.
+      - name: a lock with one wrong sha256
+        run: |
+          perl -pe 's/^(gotestsum linux amd64 )1/${1}0/' .github/actions/setup-go-lib/testdata/go-proc.tools.lock > "$DIR/tools.lock"
+          if cmp -s .github/actions/setup-go-lib/testdata/go-proc.tools.lock "$DIR/tools.lock"; then
+            echo "::error title=setup-go-lib-test::the lock changed nothing"
+            exit 1
+          fi
+
+      - id: setup
+        continue-on-error: true
+        uses: ./.github/actions/setup-go-lib
+        with:
+          working-directory: .github/actions/setup-go-lib/testdata/wrong-sha
+
+      - name: the wrong sha256 is red, for that reason
+        env:
+          OUTCOME: ${{ steps.setup.outcome }}
+          RED_FILE: ${{ runner.temp }}/setup-go-lib/red
+          BIN: ${{ runner.temp }}/setup-go-lib/bin
+        run: |
+          want="gotestsum for linux/amd64 is sha256 11ccddeaf708ef228889f9fe2f68291a75b27013ddfc3b18156e094f5f40e8ee, and the lock says 01ccddeaf708ef228889f9fe2f68291a75b27013ddfc3b18156e094f5f40e8ee"
+          if [ "$OUTCOME" != failure ]; then
+            echo "::error title=setup-go-lib-test::setup-go-lib took a wrong sha256 (outcome $OUTCOME)"
+            exit 1
+          fi
+          if ! grep -qF -- "$want" "$RED_FILE"; then
+            echo "::error title=setup-go-lib-test::setup-go-lib was red for another reason: $(cat "$RED_FILE" 2>/dev/null || echo none given)"
+            exit 1
+          fi
+          if [ -e "$BIN/gotestsum" ]; then
+            echo "::error title=setup-go-lib-test::gotestsum reached PATH all the same"
+            exit 1
+          fi
+          echo "red: $want"
+
+  # A dispatch on main whose job checks out a commit an input names, as a release tier does, must
+  # not save what it built into main's scope. The gate is run as save runs it, with main's ref and
+  # a dispatch given to it, so no pull request can make it write: the cache is never touched.
+  other-sha:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: birdtable/go-proc
+          ref: ${{ env.GO_PROC_SHA }}
+          path: other
+          persist-credentials: false
+
+      - name: main's dispatch saves nothing from another commit, and saves from its own
+        env:
+          REF: refs/heads/main
+          EVENT: workflow_dispatch
+          SHA: ${{ github.sha }}
+          SETUP_GO_LIB_KEY: setup-go-lib-v1-other-sha
+          SETUP_GO_LIB_HIT: miss
+          GATE_SH: .github/actions/setup-go-lib/save/gate.sh
+        run: |
+          gate() {
+            out="$RUNNER_TEMP/gate-$1"
+            : > "$out"
+            WORKSPACE="$2" GITHUB_OUTPUT="$out" GITHUB_STEP_SUMMARY=/dev/null bash "$GATE_SH" >&2 || exit 1
+            sed -n 's/^save=//p' "$out"
+          }
+          saved=$(gate other "$GITHUB_WORKSPACE/other")
+          if [ "$saved" != false ]; then
+            echo "::error title=setup-go-lib-test::a main dispatch that checked out $GO_PROC_SHA, not $SHA, would save (save=$saved)"
+            exit 1
+          fi
+          saved=$(gate own "$GITHUB_WORKSPACE")
+          if [ "$saved" != true ]; then
+            echo "::error title=setup-go-lib-test::a main dispatch at its own commit $SHA would not save (save=$saved)"
+            exit 1
+          fi
+          echo "another commit saves nothing, the run's own commit saves"
