@@ -153,9 +153,10 @@ export function scanDiff(classes, diff) {
 
 // findings is the hits in entries, the paths and added lines of a diff that scanDiff read, whose
 // paths are files: patterns.json's classes in each one's text, and, given gitleaks, gitleaks's
-// findings, with gitleaks-testdata.toml for the lines added to a file at testdataPath and
-// gitleaks.toml for every path and every other line. Each hit is {file, line, cls, what}, at its
-// entry's file and line, line 0 for a path.
+// findings, with gitleaks-testdata.toml for the lines added to a file at testdataPath,
+// gitleaks-gosum.toml for the lines added to a file at gosumPath, and gitleaks.toml for every path
+// and every other line. Each hit is {file, line, cls, what}, at its entry's file and line, line 0 for
+// a path.
 function findings(classes, files, entries, bin) {
   const out = [];
   for (const a of entries) {
@@ -164,13 +165,18 @@ function findings(classes, files, entries, bin) {
   if (!bin) return out;
   // The entries go to gitleaks one to a line, so a finding's line is the index of what it found in.
   const testdata = (a) => a.line > 0 && testdataPath.test(files[a.file]);
+  const gosum = (a) => a.line > 0 && gosumPath.test(files[a.file]);
   const runs = [
-    { config: gitleaksConfig, lines: entries.filter((a) => !testdata(a)) },
+    { config: gitleaksConfig, lines: entries.filter((a) => !testdata(a) && !gosum(a)) },
     { config: gitleaksTestdataConfig, lines: entries.filter(testdata) },
+    { config: gitleaksGosumConfig, lines: entries.filter(gosum) },
   ];
   for (const { config, lines } of runs) {
     if (lines.length === 0) continue;
-    for (const f of gitleaks(bin, lines.map((a) => a.text).join("\n"), config)) {
+    // Each line ends in a newline, the last one too. gitleaks gives an allowlist whose regexTarget
+    // is line the text from the newline before the match to the newline after it; a last line with
+    // no newline after it would be given as the whole input, which no one-line allowance matches.
+    for (const f of gitleaks(bin, lines.map((a) => `${a.text}\n`).join(""), config)) {
       const a = lines[f.StartLine - 1];
       if (!a) throw new Error("gitleaks reported a line past the end of the diff");
       out.push({ file: a.file, line: a.line, cls: "secret", what: secret(f) });
@@ -280,11 +286,16 @@ const escape = (s, prop) => {
 
 // The gitleaks configs beside this file. gitleaks.toml is gitleaks's own rules, for every line but
 // those below. gitleaks-testdata.toml is the same rules and one allowlist entry, for the lines a pull
-// request adds to a file whose path is testdataPath: a golangci-lint plugin's recorded JSON. gitleaks
-// reads text on its stdin and sees no path, so the path is decided here, from git's diff.
+// request adds to a file whose path is testdataPath: a golangci-lint plugin's recorded JSON.
+// gitleaks-gosum.toml is the same rules and one allowlist entry, for the lines a pull request adds to
+// a file whose path is gosumPath: a Go checksum file, go.sum or go.work.sum in any folder, or a tool's
+// .sum file in tools/. gitleaks reads text on its stdin and sees no path, so the path is decided here,
+// from git's diff; gitleaks's own paths allowlist for go.sum never matches.
 const gitleaksConfig = join(dirname(fileURLToPath(import.meta.url)), "gitleaks.toml");
 const gitleaksTestdataConfig = join(dirname(fileURLToPath(import.meta.url)), "gitleaks-testdata.toml");
+const gitleaksGosumConfig = join(dirname(fileURLToPath(import.meta.url)), "gitleaks-gosum.toml");
 export const testdataPath = /^plugins\/golangci-lint\/[^/]+\/testdata\/.+\.json$/;
+export const gosumPath = /(?:^|\/)go\.(?:work\.)?sum$|^tools\/[^/]+\.sum$/;
 
 // gitleaks has the gitleaks binary scan input, given on its stdin, and returns the findings of its
 // JSON report. Text is given on stdin, never as a clone to scan, because gitleaks honours a
