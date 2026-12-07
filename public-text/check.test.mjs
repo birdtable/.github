@@ -704,7 +704,12 @@ test("run: the real gitleaks allows a Go checksum line in a go.sum, go.work.sum 
   // a fixed id of entropy 3.9, above the 3 that rule wants.
   const upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
   const id = j("AK", "IA", [...createHash("sha256").update("public-text fixture 6").digest().subarray(0, 16)].map((b) => upper[b % 32]).join(""));
-  const aws = sum(`example.com/${id}`, "v1.0.0", "", createHash("sha256").update("public-text fixture 4").digest("base64"));
+  const hash = createHash("sha256").update("public-text fixture 4").digest("base64");
+  const aws = sum(`example.com/${id}`, "v1.0.0", "", hash);
+  // Checksum-shaped lines whose module field, or version field, is a key and its value.
+  const keyed = j("api", "_key=", key);
+  const inModule = sum(keyed, "v0", "", hash);
+  const inVersion = sum("example.com/m", `v0.1.0:${keyed}`, "", hash);
   const files = {
     // 1. passes: real checksum lines in go.sum, go.work.sum, a folder's go.sum and tools/hatch.sum.
     "go.sum": sums,
@@ -713,9 +718,10 @@ test("run: the real gitleaks allows a Go checksum line in a go.sum, go.work.sum 
     "tools/hatch.sum": sums,
     // 2. fails: a key in a .go file.
     "key.go": `${keyLine}\n`,
-    // 3. fails: a key after a checksum, on a line of its own, and before a checksum, in go.sum; and a
-    // checksum-shaped line that another rule finds.
-    "bad/go.sum": [`${modules[0]} ${keyLine}`, keyLine, `${keyLine} ${modules[0]}`, aws, ""].join("\n"),
+    // 3. fails: a key after a checksum, on a line of its own, and before a checksum, in go.sum; a
+    // checksum-shaped line that another rule finds; and a key in a checksum-shaped line's module field
+    // and in its version field.
+    "bad/go.sum": [`${modules[0]} ${keyLine}`, keyLine, `${keyLine} ${modules[0]}`, aws, inModule, inVersion, ""].join("\n"),
     // 4. fails: the checksum lines in a .go file, so the allowance follows the path, not the text.
     "sums.go": sums,
     // 5. fails: the checksum lines in a .sum file outside gosumPath.
@@ -731,6 +737,8 @@ test("run: the real gitleaks allows a Go checksum line in a go.sum, go.work.sum 
     ["bad/go.sum", 2],
     ["bad/go.sum", 3],
     ["bad/go.sum", 4],
+    ["bad/go.sum", 5],
+    ["bad/go.sum", 6],
     ["sums.go", 1],
     ["sums.go", 3],
     ["sums.go", 5],
