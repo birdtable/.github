@@ -11,7 +11,7 @@ import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
-import { load, run, scan, scanDiff, testdataPath, unquote } from "./check.mjs";
+import { gosumPath, load, run, scan, scanDiff, testdataPath, unquote } from "./check.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const patterns = join(here, "patterns.json");
@@ -428,7 +428,7 @@ const a = process.argv.slice(2);
 const at = (f) => a[a.indexOf(f) + 1];
 const want = ["stdin", "--config", "--gitleaks-ignore-path", "--ignore-gitleaks-allow", "--redact", "--exit-code", "--report-path"];
 for (const w of want) if (!a.includes(w)) { console.error("missing " + w); process.exit(4); }
-const configs = { ${JSON.stringify(join(here, "gitleaks.toml"))}: "fake-rule", ${JSON.stringify(join(here, "gitleaks-testdata.toml"))}: "fake-testdata-rule" };
+const configs = { ${JSON.stringify(join(here, "gitleaks.toml"))}: "fake-rule", ${JSON.stringify(join(here, "gitleaks-testdata.toml"))}: "fake-testdata-rule", ${JSON.stringify(join(here, "gitleaks-gosum.toml"))}: "fake-gosum-rule" };
 const rule = configs[at("--config")];
 if (!rule) { console.error("config"); process.exit(4); }
 if (fs.realpathSync(at("--gitleaks-ignore-path")) !== fs.realpathSync(process.cwd()) || fs.readdirSync(process.cwd()).length !== 0) { console.error("cwd"); process.exit(4); }
@@ -515,6 +515,60 @@ test("run: a testdata JSON's added lines go to gitleaks with gitleaks-testdata.t
     /the path of file \d of the diff: a secret \(gitleaks rule fake-rule\)/,
     /file \d of the diff, line 2: a secret \(gitleaks rule fake-testdata-rule\)/,
     /public-text: 6 hits \(secret 6\)/,
+  ]) {
+    assert.match(out, w);
+  }
+});
+
+test("gosumPath is go.sum or go.work.sum in any folder, or a .sum file in tools/, and nothing else", () => {
+  for (const p of ["go.sum", "go.work.sum", "a/go.sum", "a/b/go.work.sum", "tools/hatch.sum", "tools/changie.sum"]) {
+    assert.ok(gosumPath.test(p), p);
+  }
+  for (const p of [
+    "docs/x.sum",
+    "x.sum",
+    "ago.sum",
+    "a/xgo.sum",
+    "go.sum.txt",
+    "go.sum/a.go",
+    "go.mod",
+    "go.work",
+    "go_sum",
+    "goXsum",
+    "go.workXsum",
+    "tools/a/b.sum",
+    "a/tools/hatch.sum",
+    "tools/hatch.sum.txt",
+    "tools/.sum/a",
+  ]) {
+    assert.ok(!gosumPath.test(p), p);
+  }
+});
+
+test("run: a checksum file's added lines go to gitleaks with gitleaks-gosum.toml, and its path and every other line with gitleaks.toml", () => {
+  const bin = fake();
+  const r = repo(
+    {
+      "go.sum": "clean\nFAKE-SECRET\n",
+      "tools/hatch.sum": "FAKE-SECRET\n",
+      "docs/x.sum": "FAKE-SECRET\n",
+      "a.go": "FAKE-SECRET\n",
+      "FAKE-SECRET/go.sum": "clean\nFAKE-SECRET\n",
+    },
+    "m\n\nFAKE-SECRET",
+  );
+  const { code, out } = check(r, { PR_TITLE: "FAKE-SECRET" }, ["--gitleaks", bin]);
+  assert.equal(code, 1, out);
+  for (const w of [
+    /::error file=go\.sum,line=2,title=public-text secret::go\.sum, line 2: a secret \(gitleaks rule fake-gosum-rule\)/,
+    /tools\/hatch\.sum, line 1: a secret \(gitleaks rule fake-gosum-rule\)/,
+    /docs\/x\.sum, line 1: a secret \(gitleaks rule fake-rule\)/,
+    /a\.go, line 1: a secret \(gitleaks rule fake-rule\)/,
+    /the path of file \d of the diff: a secret \(gitleaks rule fake-rule\)/,
+    /file \d of the diff, line 2: a secret \(gitleaks rule fake-gosum-rule\)/,
+    /the pull request's title: a secret \(gitleaks rule fake-rule\)/,
+    new RegExp(`commit ${r.head}, message line 3: a secret \\(gitleaks rule fake-rule\\)`),
+    /public-text: 8 hits \(secret 8\)/,
   ]) {
     assert.match(out, w);
   }
@@ -618,6 +672,79 @@ test("run: the real gitleaks allows a linter list in a golangci-lint plugin's te
   assert.ok(!out.includes(`file=${td}/basic/response.json,`), out);
   assert.match(out, new RegExp(`public-text: ${want.length} hits \\(secret ${want.length}\\)`));
   assert.ok(!out.includes(hex) && !out.includes(mixed), "the log holds the secret");
+});
+
+test("run: the real gitleaks allows a Go checksum line in a go.sum, go.work.sum or tools .sum file, and nothing else", (t) => {
+  const bin = process.env.GITLEAKS;
+  if (!bin) {
+    assert.ok(!process.env.CI, "CI is set and GITLEAKS is not, so this test cannot run");
+    t.diagnostic("GITLEAKS is not set, so the real gitleaks was not run");
+    return;
+  }
+  // Real checksum lines, from go.sum files: a module whose path holds auth puts auth, a colon and the
+  // checksum on one line, which generic-api-key reads as a secret. Each is built from its fields, so
+  // this file holds none as one line.
+  const sum = (mod, v, gomod, h) => `${mod} ${v}${gomod} h1:${h}`;
+  const modules = [
+    sum("golang.org/x/oauth2", "v0.37.0", "", "JUlcxA8oAtauLfiH8FX2/FkAWHAdi0QtGCGc+hofE98="),
+    sum("golang.org/x/oauth2", "v0.38.0", "", "uW7XQbcu1eoiQS7uMJvLOjPMl04bTbmY1VeRPxvbspI="),
+    sum("cloud.google.com/go/auth", "v0.24.0", "", "UYMbF8otPZnLAkNJ5/LYQYOq0ARcJS1P4JqTeMKbCYU="),
+  ];
+  const gomods = [
+    sum("golang.org/x/oauth2", "v0.37.0", "/go.mod", "IxwZNxUULJmpBFf9K/9NTMSIfZZuvuTy1gGxhigP/58="),
+    sum("cloud.google.com/go/auth", "v0.24.0", "/go.mod", "IFG/AMA1VWfuTrdbieEsB2GcpJyJV/phGAvogkOoPR4="),
+  ];
+  // The module lines first and last, so the first line of gitleaks's input and its last are each one.
+  const sums = [modules[0], gomods[0], modules[1], gomods[1], modules[2], ""].join("\n");
+  // A fixed key of 40 mixed-case letters and digits, of entropy 4.7, holding none of gitleaks's stop
+  // words, so the rows below never pass by chance.
+  const key = createHash("sha512").update("public-text fixture 5").digest("base64").replace(/[^A-Za-z0-9]/g, "").slice(0, 40);
+  const keyLine = j("api", "_key = ", JSON.stringify(key));
+  // A checksum-shaped line whose module path holds an AWS access key id, which aws-access-token finds:
+  // a fixed id of entropy 3.9, above the 3 that rule wants.
+  const upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  const id = j("AK", "IA", [...createHash("sha256").update("public-text fixture 6").digest().subarray(0, 16)].map((b) => upper[b % 32]).join(""));
+  const aws = sum(`example.com/${id}`, "v1.0.0", "", createHash("sha256").update("public-text fixture 4").digest("base64"));
+  const files = {
+    // 1. passes: real checksum lines in go.sum, go.work.sum, a folder's go.sum and tools/hatch.sum.
+    "go.sum": sums,
+    "go.work.sum": sums,
+    "mod/go.sum": sums,
+    "tools/hatch.sum": sums,
+    // 2. fails: a key in a .go file.
+    "key.go": `${keyLine}\n`,
+    // 3. fails: a key after a checksum, on a line of its own, and before a checksum, in go.sum; and a
+    // checksum-shaped line that another rule finds.
+    "bad/go.sum": [`${modules[0]} ${keyLine}`, keyLine, `${keyLine} ${modules[0]}`, aws, ""].join("\n"),
+    // 4. fails: the checksum lines in a .go file, so the allowance follows the path, not the text.
+    "sums.go": sums,
+    // 5. fails: the checksum lines in a .sum file outside gosumPath.
+    "docs/x.sum": sums,
+  };
+  const { code, out } = check(repo(files, "m"), {}, ["--gitleaks", bin]);
+  assert.equal(code, 1, out);
+  // The module lines are lines 1, 3 and 5 of sums; the /go.mod lines hold no word generic-api-key
+  // wants beside their colon, so they are found nowhere.
+  const want = [
+    ["key.go", 1],
+    ["bad/go.sum", 1],
+    ["bad/go.sum", 2],
+    ["bad/go.sum", 3],
+    ["bad/go.sum", 4],
+    ["sums.go", 1],
+    ["sums.go", 3],
+    ["sums.go", 5],
+    ["docs/x.sum", 1],
+    ["docs/x.sum", 3],
+    ["docs/x.sum", 5],
+  ];
+  const got = new Set([...out.matchAll(/^::error file=([^,]+),line=(\d+),title=public-text secret::/gm)].map((m) => `${m[1]}:${m[2]}`));
+  assert.deepEqual([...got].sort(), want.map(([f, line]) => `${f}:${line}`).sort(), out);
+  for (const [f, line] of [["sums.go", 1], ["sums.go", 3], ["sums.go", 5], ["docs/x.sum", 1], ["docs/x.sum", 3], ["docs/x.sum", 5]]) {
+    assert.ok(out.includes(`${f}, line ${line}: a secret (gitleaks rule generic-api-key)`), `${f}:${line}\n${out}`);
+  }
+  assert.ok(out.includes("bad/go.sum, line 4: a secret (gitleaks rule aws-access-token)"), out);
+  assert.ok(!out.includes(key) && !out.includes(id), "the log holds the secret");
 });
 
 test("the workflow and its test fetch the same gitleaks", () => {
