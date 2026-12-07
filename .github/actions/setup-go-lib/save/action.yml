@@ -1,0 +1,58 @@
+# setup-go-lib/save: the last step of a job that ran setup-go-lib. It writes the cache under the key
+# setup-go-lib restored, and only from main, on a schedule or a dispatch: a pull request, a push or a
+# tag reads the cache and never writes it, so no branch's run can put what main's runs then read.
+# An exact hit is not written again. The step says which it did, in the log and the job summary.
+name: setup-go-lib/save
+description: Write setup-go-lib's cache, only from main on a schedule or a dispatch.
+
+outputs:
+  saved:
+    description: true when this step wrote the cache.
+    value: ${{ steps.gate.outputs.save == 'true' && steps.save.outcome == 'success' }}
+
+runs:
+  using: composite
+  steps:
+    - name: may this run save
+      id: gate
+      shell: bash
+      env:
+        REF: ${{ github.ref }}
+        EVENT: ${{ github.event_name }}
+      run: |
+        if [ -z "${SETUP_GO_LIB_KEY:-}" ]; then
+          echo "::error title=setup-go-lib/save::no setup-go-lib step ran in this job"
+          exit 1
+        fi
+        save=false
+        why="$EVENT on $REF reads the cache only"
+        if [ "$REF" = refs/heads/main ] && { [ "$EVENT" = schedule ] || [ "$EVENT" = workflow_dispatch ]; }; then
+          if [ "$SETUP_GO_LIB_HIT" = exact ]; then
+            why="the cache has $SETUP_GO_LIB_KEY already"
+          else
+            save=true
+            why="main's $EVENT writes $SETUP_GO_LIB_KEY"
+          fi
+        fi
+        echo "save=$save" >> "$GITHUB_OUTPUT"
+        echo "setup-go-lib/save: $why"
+        echo "setup-go-lib/save: $why" >> "$GITHUB_STEP_SUMMARY"
+        echo "at=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+    - name: save the cache
+      id: save
+      if: steps.gate.outputs.save == 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ env.SETUP_GO_LIB_PATHS }}
+        key: ${{ env.SETUP_GO_LIB_KEY }}
+
+    - name: the save's seconds
+      if: steps.gate.outputs.save == 'true'
+      shell: bash
+      env:
+        T0: ${{ steps.gate.outputs.at }}
+      run: |
+        line="setup-go-lib/save: $(( $(date +%s) - T0 ))s"
+        echo "$line"
+        echo "$line" >> "$GITHUB_STEP_SUMMARY"
