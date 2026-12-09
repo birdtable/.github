@@ -11,6 +11,7 @@ Small tools for home and code.
 
 - **[skein](https://github.com/birdtable/skein)**: a project's AI coding agents, declared in a roster, started from it and kept to it.
 - **[hatch](https://github.com/birdtable/hatch)**: the shared checks, as one pinned tool.
+- **[ci](https://github.com/birdtable/ci)**: the shared CI: reusable workflows, actions and the change-based selection every birdtable repository calls.
 
 ### Rules
 

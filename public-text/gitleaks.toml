@@ -1,9 +1,0 @@
-# The gitleaks config check.mjs passes with --config: gitleaks's own rules, unchanged, for every path
-# and line but two kinds of added line: those added to a golangci-lint plugin's testdata JSON, which
-# gitleaks-testdata.toml takes, and those added to a Go checksum file (go.sum or go.work.sum in any
-# folder, or tools/<name>.sum: gosumPath in check.mjs), which gitleaks-gosum.toml takes. Passing it
-# means
-# a GITLEAKS_CONFIG in the environment, or a .gitleaks.toml in the pull request, never decides what
-# gitleaks looks for.
-[extend]
-useDefault = true
