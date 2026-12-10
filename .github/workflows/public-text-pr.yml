@@ -4,6 +4,9 @@ name: public-text
 on:
   pull_request:
     types: [opened, edited, synchronize, reopened]
+concurrency:
+  group: public-text-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
