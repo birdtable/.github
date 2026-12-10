@@ -1,0 +1,20 @@
+# This repository's own caller of public-text, as every public repository has one: a workflow file of
+# its own, so an edit to a pull request's title or body runs this check again and nothing else. The
+# organization profile is public text too. It calls birdtable/ci's main copy, as every other caller
+# does: public-text now lives in birdtable/ci, and its page is docs/public-text.md there.
+name: public-text
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+concurrency:
+  group: public-text-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  public-text:
+    uses: birdtable/ci/.github/workflows/public-text.yml@main # zizmor: ignore[unpinned-uses] birdtable's own workflow, by branch, as every caller uses it
