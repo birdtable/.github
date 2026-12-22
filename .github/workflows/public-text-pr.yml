@@ -1,4 +1,4 @@
-# .github/workflows/public-text.yml: birdtable/ci's public-text check, when the pull request is opened,
+# .github/workflows/public-text-pr.yml: birdtable/ci's public-text check, when the pull request is opened,
 # edited, reopened or marked ready, and on every push to it, a draft's too.
 # What it reads and why: birdtable/ci docs/public-text.md
 name: public-text
@@ -10,7 +10,10 @@ on:
 # group starts with this file's name. What it reads: birdtable/ci docs/own-ci.md
 concurrency:
   group: >-
-    ${{ github.event_name != 'pull_request' && format('public-text-pr-{0}', github.run_id)
+    ${{ github.event_name != 'pull_request' && github.ref_type == 'tag' && format('public-text-pr-release-{0}', github.ref_name)
+    || github.event_name != 'pull_request' && format('public-text-pr-{0}', github.run_id)
+    || github.event.action == 'labeled' && !contains(fromJSON('["ci:full","ci:os","ci:race-all"]'), github.event.label.name) && format('public-text-pr-label-{0}', github.run_id)
+    || github.event.action == 'edited' && !github.event.changes.title && !github.event.changes.body && format('public-text-pr-unread-{0}', github.run_id)
     || startsWith(github.head_ref, 'drain-') && (github.event.pull_request.draft != true && github.event.action != 'synchronize' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && format('public-text-pr-{0}', github.ref)
     || !startsWith(github.head_ref, 'drain-') && contains(github.event.pull_request.labels.*.name, 'ci:full') && format('public-text-pr-ci-full-{0}', github.ref)
     || format('public-text-pr-{0}', github.run_id) }}
@@ -19,4 +22,8 @@ permissions:
   contents: read
 jobs:
   public-text:
-    uses: birdtable/ci/.github/workflows/public-text.yml@4fd87015dc8c24fac38f2cf29ba79f15dc496982 # main
+    uses: birdtable/ci/.github/workflows/public-text.yml@main
+    with:
+      names-required: true
+    secrets:
+      names: ${{ secrets.PUBLIC_TEXT_NAMES }}
